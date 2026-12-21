@@ -124,6 +124,34 @@ pub static EYE_OFF: Icon = Icon {
     body: r#"<path d="M10.58 10.58a2 2 0 0 0 2.84 2.84" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/><path d="M9.88 5.09A9.77 9.77 0 0 1 12 4.85c6 0 9.5 7.15 9.5 7.15a16.8 16.8 0 0 1-3.16 4.19M6.61 6.61A16.8 16.8 0 0 0 2.5 12s3.5 7.15 9.5 7.15a9.7 9.7 0 0 0 4.39-1.05" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3 3l18 18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Sliders icon for in-app Settings (`⌘,`).
+pub static SETTINGS: Icon = Icon {
+    name: "clippy-settings",
+    view: 24.0,
+    body: r#"<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Back chevron for returning from Settings to the clipboard feed.
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "clippy-chevron-left",
+    view: 24.0,
+    body: r#"<path d="M15 18l-6-6 6-6" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Display monitor icon for Active Display placement settings.
+pub static MONITOR: Icon = Icon {
+    name: "clippy-monitor",
+    view: 24.0,
+    body: r#"<rect x="2.5" y="3.5" width="19" height="13" rx="2.5" stroke="currentColor" stroke-width="1.85" fill="none"/><path d="M8 20.5h8M12 16.5v4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Database / storage stack icon for History & Storage settings.
+pub static DATABASE: Icon = Icon {
+    name: "clippy-database",
+    view: 24.0,
+    body: r#"<ellipse cx="12" cy="5.5" rx="8" ry="3" stroke="currentColor" stroke-width="1.85" fill="none"/><path d="M4 5.5v13c0 1.66 3.58 3 8 3s8-1.34 8-3v-13M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Renders a crisp 44×44 (2× Retina for 22pt menu bar) monochrome paperclip template `TrayIcon`.
 /// When `paused` is true, adds a clean diagonal slash across the glyph.
 pub fn paperclip_tray_icon(paused: bool) -> TrayIcon {

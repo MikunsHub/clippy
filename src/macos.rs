@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::model::{ClipItem, ClipKind, classify_text, hash_bytes, now_unix, truncate_chars};
 use crate::secrets;
+use crate::settings::AppSettings;
 use crate::store::{HistoryStore, png_dimensions};
 
 /// Pasteboard marker UTIs indicating secrets or transient payloads that must never be saved.
@@ -229,11 +230,35 @@ mod imp {
         paths
     }
 
+    /// Returns the macOS `CGDirectDisplayID` (`NSScreenNumber`) of the active display containing
+    /// the window currently receiving keyboard events (`NSScreen.mainScreen`).
+    pub fn active_display_id() -> Option<u32> {
+        autoreleasepool(|| unsafe {
+            let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+            if screen.is_null() {
+                return None;
+            }
+            let desc: *mut AnyObject = msg_send![screen, deviceDescription];
+            if desc.is_null() {
+                return None;
+            }
+            let key = NSString::from_str("NSScreenNumber");
+            let num: *mut AnyObject = msg_send![desc, objectForKey: key.as_objc_ptr()];
+            if num.is_null() {
+                return None;
+            }
+            let display_id: u32 = msg_send![num, unsignedIntValue];
+            (display_id != 0).then_some(display_id)
+        })
+    }
+
     /// Reads the current macOS general pasteboard if it is not concealed/excluded.
-    pub fn capture_pasteboard(store: &HistoryStore, secret_protection: bool) -> Option<CapturedClip> {
+    pub fn capture_pasteboard(store: &HistoryStore, settings: &AppSettings) -> Option<CapturedClip> {
         autoreleasepool(|| {
             let front = frontmost_app();
-            if is_excluded_bundle(front.bundle_id.as_deref()) {
+            if is_excluded_bundle(front.bundle_id.as_deref())
+                || settings.is_custom_excluded(&front.name, front.bundle_id.as_deref())
+            {
                 return None;
             }
             let pb = NSPasteboard::general_pasteboard();
@@ -355,10 +380,14 @@ mod imp {
                     bundle_id: front.bundle_id.clone(),
                     window_title: front.window_title.clone(),
                 };
-                if secret_protection
+                if settings.secret_protection
                     && let Some(matched) = secrets::detect_secret_with_context(&text, &ctx)
                 {
-                    let expires_at = now.saturating_add(matched.kind.ttl().as_secs());
+                    let ttl_secs = match matched.kind {
+                        secrets::SecretKind::Otp => settings.otp_ttl_secs(),
+                        _ => settings.secret_ttl_secs(),
+                    };
+                    let expires_at = now.saturating_add(ttl_secs);
                     let display_source = match ctx.context_hint() {
                         Some(hint) if !front.name.eq_ignore_ascii_case(hint) => {
                             format!("{} ({hint})", front.name)
@@ -554,9 +583,10 @@ mod imp {
 mod imp {
     use super::*;
     pub fn accessibility_trusted() -> bool { false }
+    pub fn active_display_id() -> Option<u32> { None }
     pub fn frontmost_app() -> FrontApp { FrontApp::default() }
     pub fn pasteboard_change_count() -> isize { 0 }
-    pub fn capture_pasteboard(_store: &HistoryStore, _secret_protection: bool) -> Option<CapturedClip> { None }
+    pub fn capture_pasteboard(_store: &HistoryStore, _settings: &AppSettings) -> Option<CapturedClip> { None }
     pub fn write_text_to_pasteboard(_text: &str) -> isize { 0 }
     pub fn write_concealed_text_to_pasteboard(_text: &str) -> isize { 0 }
     pub fn clear_pasteboard_if_rev(_expected_rev: isize) -> bool { false }
@@ -566,8 +596,8 @@ mod imp {
 }
 
 pub use imp::{
-    accessibility_trusted, capture_pasteboard, clear_pasteboard_if_rev, frontmost_app,
-    pasteboard_change_count, send_cmd_v, write_concealed_text_to_pasteboard,
+    accessibility_trusted, active_display_id, capture_pasteboard, clear_pasteboard_if_rev,
+    frontmost_app, pasteboard_change_count, send_cmd_v, write_concealed_text_to_pasteboard,
     write_files_to_pasteboard, write_png_to_pasteboard, write_text_to_pasteboard,
 };
 
