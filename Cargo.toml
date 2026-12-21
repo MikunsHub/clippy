@@ -1,0 +1,14 @@
+[package]
+name = "clippy"
+version = "0.1.0"
+edition = "2024"
+description = "Native macOS clipboard manager built with Rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", features = ["keys-overlay"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { git = "https://github.com/anomalyco/rune.git", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", features = ["app-kit", "foundation"] }
