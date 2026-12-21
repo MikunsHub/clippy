@@ -256,6 +256,86 @@ impl HistoryStore {
         .flatten()
     }
 
+    /// Saves Apple Vision OCR text for an image clip into `clips`, `clip_payloads`, and `clips_fts`
+    /// so screenshots become instantly searchable by their text content.
+    pub fn update_image_ocr(&self, id: u64, ocr_text: Option<&str>) {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cleaned = ocr_text.map(str::trim).filter(|s| !s.is_empty());
+        let Ok(tx) = conn.transaction() else { return };
+
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind_json, title, source_app FROM clips WHERE id = ?1",
+                params![id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let Some((kind_json, title, source_app)) = row else {
+            return;
+        };
+        let Ok(mut kind) = serde_json::from_str::<ClipKind>(&kind_json) else {
+            return;
+        };
+        if let ClipKind::Image { ref mut ocr_done, .. } = kind {
+            *ocr_done = true;
+        } else {
+            return;
+        }
+
+        let updated_kind_json = serde_json::to_string(&kind).unwrap_or(kind_json);
+        let snippet = cleaned.map(|t| truncate_chars(t, 280)).unwrap_or_default();
+
+        let _ = tx.execute(
+            "UPDATE clips SET kind_json = ?1, snippet = ?2 WHERE id = ?3",
+            params![updated_kind_json, snippet, id as i64],
+        );
+        let _ = tx.execute(
+            "INSERT INTO clip_payloads (clip_id, full_text) VALUES (?1, ?2)
+             ON CONFLICT(clip_id) DO UPDATE SET full_text = excluded.full_text",
+            params![id as i64, cleaned],
+        );
+        let fts_body = cleaned
+            .map(|t| t.chars().take(16_384).collect::<String>())
+            .unwrap_or_default();
+        let _ = tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![id as i64]);
+        let _ = tx.execute(
+            "INSERT INTO clips_fts (rowid, title, source_app, body) VALUES (?1, ?2, ?3, ?4)",
+            params![id as i64, title, source_app, fts_body],
+        );
+        let _ = tx.commit();
+    }
+
+    /// Returns recent image clips that have not yet been scanned by Apple Vision OCR.
+    pub fn pending_ocr_images(&self, limit: usize) -> Vec<(u64, PathBuf)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, kind_json FROM clips
+             WHERE kind_tag = 'image'
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map(params![(limit * 2).max(1) as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (id, kind_json) in rows.flatten() {
+                if let Ok(ClipKind::Image { blob_path, ocr_done, .. }) =
+                    serde_json::from_str::<ClipKind>(&kind_json)
+                    && !ocr_done
+                    && !blob_path.as_os_str().is_empty()
+                    && blob_path.exists()
+                {
+                    pending.push((id as u64, blob_path));
+                    if pending.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        pending
+    }
+
     /// Toggles pin state in SQLite and returns the new pinned flag.
     pub fn toggle_pin(&self, id: u64) -> Option<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,27 +431,40 @@ impl HistoryStore {
             where_clauses.push(format!("c.tab_group = ?{}", bind_vals.len()));
         }
 
-        let mut use_fts = false;
+        let mut join_payloads = false;
         if !trimmed.is_empty() {
             if let Some(app_q) = trimmed.strip_prefix('@') {
-                bind_vals.push(rusqlite::types::Value::Text(format!("%{}%", app_q.trim())));
-                where_clauses.push(format!("c.source_app LIKE ?{} COLLATE NOCASE", bind_vals.len()));
-            } else if let Some(fts_expr) = build_fts_query(trimmed) {
-                use_fts = true;
-                bind_vals.push(rusqlite::types::Value::Text(fts_expr));
-                where_clauses.push(format!("clips_fts MATCH ?{}", bind_vals.len()));
-            } else {
-                // Fallback LIKE for pure punctuation queries like `#7857FF` or `->`
-                bind_vals.push(rusqlite::types::Value::Text(format!("%{trimmed}%")));
-                let idx = bind_vals.len();
+                bind_vals.push(rusqlite::types::Value::Text(format!(
+                    "%{}%",
+                    escape_like(app_q.trim())
+                )));
                 where_clauses.push(format!(
-                    "(c.title LIKE ?{idx} COLLATE NOCASE OR c.snippet LIKE ?{idx} COLLATE NOCASE OR c.source_app LIKE ?{idx} COLLATE NOCASE)"
+                    "c.source_app LIKE ?{} ESCAPE '\\' COLLATE NOCASE",
+                    bind_vals.len()
                 ));
+            } else {
+                // Full substring matching across title, snippet, source app, AND full payload
+                // (including Vision OCR text), so searching `25` matches `232556` and searching
+                // `glass` matches `quantum_glass_shader`.
+                join_payloads = true;
+                for term in trimmed.split_whitespace().take(8) {
+                    bind_vals.push(rusqlite::types::Value::Text(format!(
+                        "%{}%",
+                        escape_like(term)
+                    )));
+                    let idx = bind_vals.len();
+                    where_clauses.push(format!(
+                        "(c.title LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
+                         OR c.snippet LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
+                         OR c.source_app LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
+                         OR COALESCE(p.full_text, '') LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE)"
+                    ));
+                }
             }
         }
 
-        let from_sql = if use_fts {
-            "FROM clips c JOIN clips_fts ON clips_fts.rowid = c.id"
+        let from_sql = if join_payloads {
+            "FROM clips c LEFT JOIN clip_payloads p ON p.clip_id = c.id"
         } else {
             "FROM clips c"
         };
@@ -520,18 +613,19 @@ fn build_fts_searchable_text(item: &ClipItem) -> String {
     parts.join(" ")
 }
 
-/// Converts user search text into a safe FTS5 prefix-matching query (e.g. `"spawn over"` -> `"spawn"* "over"*`).
-fn build_fts_query(input: &str) -> Option<String> {
-    let tokens: Vec<String> = input
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" "))
+/// Escapes SQL `LIKE` wildcard characters so `%`, `_`, and `\` match literally.
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
     }
+    out
 }
 
 /// Parses PNG width & height directly from the 24-byte IHDR header.
@@ -623,6 +717,7 @@ pub fn demo_items() -> Vec<ClipItem> {
                 height: 900,
                 byte_len: 421_888,
                 blob_path: PathBuf::new(),
+                ocr_done: true,
             },
             title: "Screenshot 2026-12-21".into(),
             full_text: None,
@@ -749,5 +844,85 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert!(page.items[0].pinned);
         assert_eq!(page.items[0].repeat_count, 2);
+    }
+
+    #[test]
+    fn image_ocr_indexes_into_fts5_and_makes_screenshots_searchable() {
+        let store = HistoryStore::open_in_memory();
+        let now = now_unix();
+        let img = ClipItem {
+            id: 0,
+            content_hash: hash_bytes("image", b"fake-invoice-screenshot"),
+            kind: ClipKind::Image {
+                width: 1280,
+                height: 720,
+                byte_len: 84_000,
+                blob_path: PathBuf::from("/tmp/nonexistent-clippy-test.png"),
+                ocr_done: false,
+            },
+            title: "Screenshot".into(),
+            full_text: None,
+            source_app: "Screenshot".into(),
+            source_bundle_id: None,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            repeat_count: 1,
+        };
+        let id = store.upsert(&img);
+        assert_eq!(store.query(FilterTab::All, false, "INV-8842", 10).matching_total, 0);
+
+        store.update_image_ocr(id, Some("Invoice #INV-8842\nTotal Due: $1,240.00\nStripe Receipt"));
+
+        let page = store.query(FilterTab::All, false, "INV-8842", 10);
+        assert_eq!(page.matching_total, 1);
+        assert_eq!(page.items[0].id, id);
+        assert!(matches!(page.items[0].kind, ClipKind::Image { ocr_done: true, .. }));
+        let full = store.load_full_text(id).unwrap();
+        assert!(full.contains("Stripe Receipt"));
+
+        // Substring match inside OCR text too (`884` matches `INV-8842`)
+        let sub_page = store.query(FilterTab::All, false, "884", 10);
+        assert_eq!(sub_page.matching_total, 1);
+        assert_eq!(sub_page.items[0].id, id);
+    }
+
+    #[test]
+    fn substring_search_matches_middle_of_numbers_and_body_content() {
+        let store = HistoryStore::open_in_memory();
+        let now = now_unix();
+        for &(body, app) in &[
+            ("232556", "Safari"),
+            ("Order confirmation number is 998123255644 in body", "Mail"),
+            ("Unrelated text 111111", "Notes"),
+        ] {
+            let (kind, title) = classify_text(body);
+            store.upsert(&ClipItem {
+                id: 0,
+                content_hash: hash_bytes("text", body.as_bytes()),
+                kind,
+                title,
+                full_text: Some(body.into()),
+                source_app: app.into(),
+                source_bundle_id: None,
+                created_at: now,
+                updated_at: now,
+                pinned: false,
+                repeat_count: 1,
+            });
+        }
+
+        // Searching `25` must match `232556` AND the body containing `23255644`
+        let res = store.query(FilterTab::All, false, "25", 10);
+        assert_eq!(res.matching_total, 2);
+        assert!(res.items.iter().any(|i| i.title == "232556"));
+
+        // Searching `255` also matches both
+        let res2 = store.query(FilterTab::All, false, "255", 10);
+        assert_eq!(res2.matching_total, 2);
+
+        // Multi-term substring search across body + app
+        let res3 = store.query(FilterTab::All, false, "conf 255", 10);
+        assert_eq!(res3.matching_total, 1);
     }
 }

@@ -124,6 +124,13 @@ pub static EYE_OFF: Icon = Icon {
     body: r#"<path d="M10.58 10.58a2 2 0 0 0 2.84 2.84" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/><path d="M9.88 5.09A9.77 9.77 0 0 1 12 4.85c6 0 9.5 7.15 9.5 7.15a16.8 16.8 0 0 1-3.16 4.19M6.61 6.61A16.8 16.8 0 0 0 2.5 12s3.5 7.15 9.5 7.15a9.7 9.7 0 0 0 4.39-1.05" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3 3l18 18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Text scan frame icon for Apple Vision OCR on screenshots.
+pub static SCAN_TEXT: Icon = Icon {
+    name: "clippy-scan-text",
+    view: 24.0,
+    body: r#"<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 9h10M7 13h7M7 17h4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Renders a crisp 44×44 (2× Retina for 22pt menu bar) monochrome paperclip template `TrayIcon`.
 /// When `paused` is true, adds a clean diagonal slash across the glyph.
 pub fn paperclip_tray_icon(paused: bool) -> TrayIcon {
