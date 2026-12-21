@@ -69,6 +69,8 @@ pub enum ClipKind {
         height: u32,
         byte_len: usize,
         blob_path: PathBuf,
+        #[serde(default)]
+        ocr_done: bool,
     },
     File {
         paths: Vec<PathBuf>,
@@ -109,7 +111,13 @@ impl ClipItem {
             ClipKind::Code { language, .. } => format!("{} · {} · {age}", self.source_app, language),
             ClipKind::Color { .. } => format!("{} · Color · {age}", self.source_app),
             ClipKind::Link { host, .. } => format!("{} · {} · {age}", self.source_app, host),
-            ClipKind::Image { width, height, .. } => format!("{width} × {height} PNG · {age}"),
+            ClipKind::Image { width, height, .. } => {
+                if self.full_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    format!("{width} × {height} · OCR · {age}")
+                } else {
+                    format!("{width} × {height} PNG · {age}")
+                }
+            }
             ClipKind::File { total_bytes, .. } => {
                 format!("{} · {} · {age}", self.source_app, format_bytes(*total_bytes))
             }
@@ -140,8 +148,19 @@ impl ClipItem {
                 format!("{} · Color · WCAG {grade} {ratio:.1}:1", self.source_app)
             }
             ClipKind::Link { host, .. } => format!("{} · Link · {host} · {age}", self.source_app),
-            ClipKind::Image { width, height, byte_len, .. } => {
-                format!("{} · {width} × {height} · {}", self.source_app, format_bytes(*byte_len as u64))
+            ClipKind::Image { width, height, byte_len, ocr_done, .. } => {
+                let ocr_tag = if self.full_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    " · OCR"
+                } else if !*ocr_done {
+                    " · Scanning…"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} · {width} × {height} · {}{ocr_tag}",
+                    self.source_app,
+                    format_bytes(*byte_len as u64)
+                )
             }
             ClipKind::File { paths, total_bytes } => {
                 let kind = if paths.len() > 1 {
