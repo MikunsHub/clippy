@@ -152,6 +152,13 @@ pub static DATABASE: Icon = Icon {
     body: r#"<ellipse cx="12" cy="5.5" rx="8" ry="3" stroke="currentColor" stroke-width="1.85" fill="none"/><path d="M4 5.5v13c0 1.66 3.58 3 8 3s8-1.34 8-3v-13M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Text scan frame icon for Apple Vision OCR on screenshots.
+pub static SCAN_TEXT: Icon = Icon {
+    name: "clippy-scan-text",
+    view: 24.0,
+    body: r#"<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 9h10M7 13h7M7 17h4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Renders a crisp 44×44 (2× Retina for 22pt menu bar) monochrome paperclip template `TrayIcon`.
 /// When `paused` is true, adds a clean diagonal slash across the glyph.
 pub fn paperclip_tray_icon(paused: bool) -> TrayIcon {

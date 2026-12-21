@@ -76,6 +76,7 @@ pub struct ClippyState {
     pub selected_id: Option<u64>,
     pub compact: bool,
     pub more_open: bool,
+    pub show_image_ocr: bool,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings: SharedSettings,
@@ -120,6 +121,7 @@ impl ClippyState {
             selected_id: None,
             compact: false,
             more_open: false,
+            show_image_ocr: false,
             settings_open: false,
             settings_section: SettingsSection::General,
             settings,
@@ -208,6 +210,28 @@ impl ClippyState {
         self.all_total = page.all_total;
         self.ensure_valid_selection();
         self.sync_image_cache();
+    }
+
+    /// Called by the background Apple Vision OCR worker when a screenshot finishes indexing.
+    pub fn on_image_ocr_updated(&mut self, clip_id: u64) {
+        if self.selected_payload.as_ref().is_some_and(|(pid, _)| *pid == clip_id) {
+            self.selected_payload = None;
+        }
+        self.refresh_from_store();
+    }
+
+    /// Returns extracted Apple Vision OCR text for an image clip, if any was recognized.
+    pub fn image_ocr_text<'a>(&'a self, item: &'a ClipItem) -> Option<&'a str> {
+        if !matches!(item.kind, ClipKind::Image { .. }) {
+            return None;
+        }
+        if let Some((pid, txt)) = &self.selected_payload
+            && *pid == item.id
+        {
+            let t = txt.trim();
+            return (!t.is_empty()).then_some(t);
+        }
+        item.full_text.as_deref().map(str::trim).filter(|t| !t.is_empty())
     }
 
     pub fn init_image_cache(&mut self, waker: Waker) {
@@ -386,6 +410,7 @@ impl ClippyState {
         }
         self.selected_id = ids.first().copied();
         self.revealed_secret_id = None;
+        self.show_image_ocr = false;
         self.load_selected_payload();
     }
 
@@ -412,6 +437,7 @@ impl ClippyState {
         self.selected_id = Some(ids[next]);
         self.more_open = false;
         self.revealed_secret_id = None;
+        self.show_image_ocr = false;
         self.load_selected_payload();
     }
 
@@ -1219,6 +1245,7 @@ fn feed_row(
                 s.selected_id = Some(item_id);
                 s.more_open = false;
                 s.revealed_secret_id = None;
+                s.show_image_ocr = false;
                 s.load_selected_payload();
             }
         });
@@ -1409,8 +1436,12 @@ fn build_stage(s: &ClippyState, p: &Palette, selected: Option<&ClipItem>, now: u
 
     let is_revealed_secret =
         matches!(item.kind, ClipKind::Secret { .. }) && s.revealed_secret_id == Some(item.id);
+    let is_expanded_ocr =
+        matches!(item.kind, ClipKind::Image { .. }) && s.show_image_ocr && s.image_ocr_text(item).is_some();
     let is_scrollable_preview =
-        matches!(item.kind, ClipKind::Code { .. } | ClipKind::Text { .. }) || is_revealed_secret;
+        matches!(item.kind, ClipKind::Code { .. } | ClipKind::Text { .. })
+            || is_revealed_secret
+            || is_expanded_ocr;
     let mut canvas = col()
         .key("stage-canvas")
         .grow(1.0)
@@ -1565,11 +1596,78 @@ fn build_hero_preview(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                         ),
                 )
         }
-        ClipKind::Image { width, height, blob_path, .. } => {
-            if let Some(img) = s.loaded_images.get(blob_path).filter(|i| i.size().is_some()) {
+        ClipKind::Image { width, height, blob_path, ocr_done, .. } => {
+            let ocr_text = s.image_ocr_text(item);
+            let ocr_accent = rgb_a(0xF4, 0x72, 0xB6, 1.0);
+
+            if s.show_image_ocr
+                && let Some(ocr) = ocr_text
+            {
+                let shown = truncate_chars(ocr, 6_000);
+                return glass_well("hero-image-ocr", p)
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .clip_rounded(13.0)
+                    .child(
+                        row()
+                            .key("hero-ocr-hdr")
+                            .h(34.0)
+                            .w_full()
+                            .px(12.0)
+                            .gap(7.0)
+                            .center_y()
+                            .fill(ocr_accent.alpha(if p.dark { 0.10 } else { 0.08 }))
+                            .child(icon(&icons::SCAN_TEXT, 13.5).color(ocr_accent))
+                            .child(
+                                text("Extracted Text (Apple Vision)")
+                                    .font(TextStyle::new(11.6, 580.0))
+                                    .color(p.text_primary),
+                            )
+                            .child(spacer())
+                            .child(
+                                row()
+                                    .key("hero-ocr-back")
+                                    .role("button")
+                                    .h(22.0)
+                                    .px(8.0)
+                                    .center()
+                                    .radius(6.5)
+                                    .continuous_corners()
+                                    .fill(p.soft_btn_bg)
+                                    .child(
+                                        text("Image")
+                                            .font(TextStyle::new(10.6, 540.0))
+                                            .color(p.text_primary),
+                                    )
+                                    .on_press(|s: &mut ClippyState| s.show_image_ocr = false),
+                            ),
+                    )
+                    .child(el().h(1.0).w_full().fill(p.divider))
+                    .child(
+                        col()
+                            .key("hero-ocr-scroll")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .min_w(0.0)
+                            .padding(13.0)
+                            .scroll(ScrollSpec::default())
+                            .child(
+                                text(shown)
+                                    .font(TextStyle::new(12.4, 430.0).lh(19.0))
+                                    .color(p.text_primary)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    );
+            }
+
+            let img_h = if ocr_text.is_some() || !*ocr_done { 148.0 } else { 184.0 };
+            let img_box = if let Some(img) = s.loaded_images.get(blob_path).filter(|i| i.size().is_some()) {
                 el().key("hero-image")
                     .w_full()
-                    .h(184.0)
+                    .h(img_h)
                     .radius(13.0)
                     .continuous_corners()
                     .clip_rounded(13.0)
@@ -1579,15 +1677,93 @@ fn build_hero_preview(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                     .child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fit))
             } else {
                 glass_well("hero-image-placeholder", p)
-                    .h(176.0)
+                    .h(img_h)
                     .center()
                     .gap(8.0)
-                    .child(icon(&icons::IMAGE, 32.0).color(rgb_a(0xF4, 0x72, 0xB6, 0.88)))
+                    .child(icon(&icons::IMAGE, 30.0).color(ocr_accent.alpha(0.88)))
                     .child(
                         text(format!("{width} × {height} PNG"))
                             .font(TextStyle::new(12.5, 520.0))
                             .color(p.text_primary),
                     )
+            };
+
+            if let Some(ocr) = ocr_text {
+                let one_line = ocr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let snippet = truncate_chars(&one_line, 44);
+                col()
+                    .key("hero-image-with-ocr")
+                    .w_full()
+                    .gap(8.0)
+                    .child(img_box)
+                    .child(
+                        row()
+                            .key("hero-ocr-bar")
+                            .role("button")
+                            .label("View extracted text")
+                            .h(34.0)
+                            .w_full()
+                            .px(11.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(10.0)
+                            .continuous_corners()
+                            .fill(p.well_bg)
+                            .border_linear_gradient(
+                                0.75,
+                                PI,
+                                [(0.0, p.well_rim_top), (1.0, p.well_rim_bot)],
+                            )
+                            .child(icon(&icons::SCAN_TEXT, 13.5).color(ocr_accent))
+                            .child(
+                                el().grow(1.0)
+                                    .min_w(0.0)
+                                    .clip_x()
+                                    .child(
+                                        text(snippet)
+                                            .font(TextStyle::new(11.2, 460.0))
+                                            .color(p.text_primary),
+                                    ),
+                            )
+                            .child(
+                                text("View")
+                                    .font(TextStyle::new(10.8, 560.0))
+                                    .color(ocr_accent),
+                            )
+                            .on_press(|s: &mut ClippyState| s.show_image_ocr = true),
+                    )
+            } else if !*ocr_done {
+                col()
+                    .key("hero-image-scanning")
+                    .w_full()
+                    .gap(8.0)
+                    .child(img_box)
+                    .child(
+                        row()
+                            .key("hero-ocr-scanning-bar")
+                            .h(30.0)
+                            .w_full()
+                            .px(11.0)
+                            .gap(7.0)
+                            .center_y()
+                            .radius(9.5)
+                            .continuous_corners()
+                            .fill(p.well_bg)
+                            .border(0.6, p.divider)
+                            .child(icon(&icons::SCAN_TEXT, 13.0).color(p.text_tertiary))
+                            .child(
+                                text("Scanning screenshot text with Apple Vision…")
+                                    .font(TextStyle::new(10.8, 460.0))
+                                    .color(p.text_secondary),
+                            ),
+                    )
+            } else {
+                img_box
             }
         }
         ClipKind::Link { host, url, has_tracking } => glass_well("hero-link", p)
@@ -1895,12 +2071,29 @@ fn build_stage_action_bar(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                 }));
         }
         ClipKind::Image { blob_path, .. } => {
-            let path_str = blob_path.to_string_lossy().into_owned();
-            let c_item = item.clone();
-            left = left.child(soft_action_button("act-img-path", "Copy Path", p, move |s, tx| {
-                s.paste_item(c_item.clone(), Some(path_str.clone()), false, tx);
-                s.status_message = Some("Copied image path".into());
-            }));
+            if let Some(ocr) = s.image_ocr_text(item) {
+                let ocr_owned = ocr.to_owned();
+                let c_item = item.clone();
+                let showing_text = s.show_image_ocr;
+                left = left
+                    .child(soft_action_button("act-copy-ocr", "Copy Text", p, move |s, tx| {
+                        s.paste_item(c_item.clone(), Some(ocr_owned.clone()), false, tx);
+                        s.status_message = Some("Copied OCR text from image".into());
+                    }))
+                    .child(soft_action_button(
+                        "act-toggle-ocr",
+                        if showing_text { "Image" } else { "Text" },
+                        p,
+                        |s, _| s.show_image_ocr = !s.show_image_ocr,
+                    ));
+            } else {
+                let path_str = blob_path.to_string_lossy().into_owned();
+                let c_item = item.clone();
+                left = left.child(soft_action_button("act-img-path", "Copy Path", p, move |s, tx| {
+                    s.paste_item(c_item.clone(), Some(path_str.clone()), false, tx);
+                    s.status_message = Some("Copied image path".into());
+                }));
+            }
         }
         ClipKind::File { paths, .. } => {
             let first = paths.first().cloned();
@@ -2097,6 +2290,21 @@ fn build_more_popover(item: &ClipItem, p: &Palette) -> El {
                 Box::new(move |s, tx| {
                     s.paste_item(c.clone(), Some(md.clone()), false, tx);
                     s.status_message = Some("Copied Markdown link".into());
+                }),
+            ));
+        }
+        ClipKind::Image { blob_path, .. } => {
+            let path_str = blob_path.to_string_lossy().into_owned();
+            let c = item.clone();
+            pop = pop.child(pop_row(
+                "pop-img-path",
+                &icons::FILE,
+                "Copy Image Path",
+                "",
+                p.text_primary,
+                Box::new(move |s, tx| {
+                    s.paste_item(c.clone(), Some(path_str.clone()), false, tx);
+                    s.status_message = Some("Copied image path".into());
                 }),
             ));
         }
@@ -2514,8 +2722,8 @@ fn build_settings_general(s: &ClippyState, p: &Palette) -> El {
         )
         .child(spacer())
         .children((!trusted).then(|| {
-            soft_action_button("btn-open-ax", "Open Settings", p, |_, _| {
-                macos::open_accessibility_settings();
+            soft_action_button("btn-open-ax", "Enable Auto-Paste", p, |_, _| {
+                let _ = macos::request_accessibility_permission(true);
             })
         }));
 

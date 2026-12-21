@@ -3,6 +3,7 @@
 mod icons;
 mod macos;
 mod model;
+mod ocr;
 mod secrets;
 mod settings;
 mod store;
@@ -101,14 +102,32 @@ fn start_clipboard_watcher(
     handle: AppHandle<ClippyState>,
     store: HistoryStore,
     settings: SharedSettings,
+    ocr_queue: ocr::OcrQueue,
     paused: Arc<AtomicBool>,
     last_written_rev: Arc<AtomicIsize>,
 ) {
+    // Lazily backfill Apple Vision OCR for up to 24 recent un-scanned screenshots on launch.
+    for (id, blob_path) in store.pending_ocr_images(24) {
+        ocr_queue.enqueue(id, blob_path);
+    }
+
     std::thread::spawn(move || {
-        let dispatch = |captured: macos::CapturedClip, store: &HistoryStore, handle: &AppHandle<ClippyState>| {
+        let dispatch = |captured: macos::CapturedClip,
+                        store: &HistoryStore,
+                        ocr_queue: &ocr::OcrQueue,
+                        handle: &AppHandle<ClippyState>| {
             match captured {
                 macos::CapturedClip::Normal(item) => {
-                    let _ = store.upsert(&item);
+                    let ocr_job = match &item.kind {
+                        model::ClipKind::Image { blob_path, ocr_done: false, .. } => {
+                            Some(blob_path.clone())
+                        }
+                        _ => None,
+                    };
+                    let id = store.upsert(&item);
+                    if let Some(blob_path) = ocr_job {
+                        ocr_queue.enqueue(id, blob_path);
+                    }
                     handle.update(|state, _| state.refresh_from_store());
                 }
                 macos::CapturedClip::Secret { item, raw_secret, pasteboard_rev } => {
@@ -124,7 +143,7 @@ fn start_clipboard_watcher(
         if !paused.load(Ordering::Acquire) {
             let cfg = settings.snapshot();
             if let Some(captured) = macos::capture_pasteboard(&store, &cfg) {
-                dispatch(captured, &store, &handle);
+                dispatch(captured, &store, &ocr_queue, &handle);
             }
         }
         let mut last_seen = macos::pasteboard_change_count();
@@ -152,7 +171,7 @@ fn start_clipboard_watcher(
             }
             let cfg = settings.snapshot();
             if let Some(captured) = macos::capture_pasteboard(&store, &cfg) {
-                dispatch(captured, &store, &handle);
+                dispatch(captured, &store, &ocr_queue, &handle);
             }
         }
     });
@@ -394,6 +413,83 @@ fn main() {
                     s.force_dark = Some(true);
                     s.headless_scene = true;
                 }),
+                ("demo-ocr", |s| {
+                    let store = seed_demo_store();
+                    let now = model::now_unix();
+                    let ocr_body = concat!(
+                        "Stripe Invoice #INV-2026-8842\n",
+                        "Clippy Pro Team · Annual License\n",
+                        "Total Paid: $149.00 USD\n",
+                        "Receipt ID: rcpt_9f8e7d6c5b4a"
+                    );
+                    let id = store.upsert(&model::ClipItem {
+                        id: 0,
+                        content_hash: model::hash_bytes("image", b"demo-ocr-invoice"),
+                        kind: model::ClipKind::Image {
+                            width: 1440,
+                            height: 900,
+                            byte_len: 318_420,
+                            blob_path: std::path::PathBuf::new(),
+                            ocr_done: false,
+                        },
+                        title: "Screenshot · Stripe Receipt".into(),
+                        full_text: None,
+                        source_app: "Screenshot".into(),
+                        source_bundle_id: Some("com.apple.screencaptureui".into()),
+                        created_at: now,
+                        updated_at: now,
+                        pinned: false,
+                        repeat_count: 1,
+                    });
+                    store.update_image_ocr(id, Some(ocr_body));
+                    s.store = store;
+                    s.refresh_from_store();
+                    s.selected_id = Some(id);
+                    s.ensure_valid_selection();
+                    s.target_app = "Notes".into();
+                    s.force_dark = Some(true);
+                    s.headless_scene = true;
+                }),
+                ("demo-ocr-text", |s| {
+                    let store = seed_demo_store();
+                    let now = model::now_unix();
+                    let ocr_body = concat!(
+                        "Stripe Invoice #INV-2026-8842\n",
+                        "Clippy Pro Team · Annual License\n",
+                        "Amount Paid: $149.00 USD\n",
+                        "Billing Period: Dec 21, 2026 – Dec 21, 2027\n",
+                        "Receipt ID: rcpt_9f8e7d6c5b4a\n",
+                        "Payment Method: Apple Pay •••• 4242"
+                    );
+                    let id = store.upsert(&model::ClipItem {
+                        id: 0,
+                        content_hash: model::hash_bytes("image", b"demo-ocr-invoice-expanded"),
+                        kind: model::ClipKind::Image {
+                            width: 1440,
+                            height: 900,
+                            byte_len: 318_420,
+                            blob_path: std::path::PathBuf::new(),
+                            ocr_done: false,
+                        },
+                        title: "Screenshot · Stripe Receipt".into(),
+                        full_text: None,
+                        source_app: "Screenshot".into(),
+                        source_bundle_id: Some("com.apple.screencaptureui".into()),
+                        created_at: now,
+                        updated_at: now,
+                        pinned: false,
+                        repeat_count: 1,
+                    });
+                    store.update_image_ocr(id, Some(ocr_body));
+                    s.store = store;
+                    s.refresh_from_store();
+                    s.selected_id = Some(id);
+                    s.show_image_ocr = true;
+                    s.ensure_valid_selection();
+                    s.target_app = "Notes".into();
+                    s.force_dark = Some(true);
+                    s.headless_scene = true;
+                }),
             ],
             ..AppSpec::new("Clippy", WINDOW_SIZE, || unreachable!(), ui::view)
         };
@@ -429,13 +525,24 @@ fn main() {
             });
 
         if !headless {
+            let ocr_queue = ocr::OcrQueue::spawn(store.clone(), handle.clone());
             start_clipboard_watcher(
                 handle.clone(),
                 store.clone(),
                 settings.clone(),
+                ocr_queue,
                 paused.clone(),
                 last_written_rev.clone(),
             );
+
+            // If Accessibility isn't granted yet and auto-paste is on, trigger macOS's native
+            // Accessibility prompt once so Clippy registers itself directly in Privacy & Security.
+            if settings.snapshot().paste_directly && !macos::accessibility_trusted() {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(450));
+                    let _ = macos::request_accessibility_permission(false);
+                });
+            }
 
             // Show the panel once briefly after startup so launching Clippy gives immediate visual confirmation.
             let startup_handle = handle.clone();
@@ -536,7 +643,7 @@ fn main() {
                         });
                     }
                     "accessibility" => {
-                        macos::open_accessibility_settings();
+                        let _ = macos::request_accessibility_permission(true);
                     }
                     "clear" => {
                         tray_handle.update(|s, _| {
