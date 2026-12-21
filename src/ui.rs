@@ -24,6 +24,10 @@ use crate::model::{
     contrast_ratio_for_swatch, format_countdown, is_light_color, now_unix, strip_tracking_params,
     to_title_case, truncate_chars,
 };
+use crate::settings::{
+    AppSettings, PlacementMode, SettingsSection, SharedSettings, format_capacity,
+    set_launch_at_login,
+};
 use crate::store::{FEED_PAGE_SIZE, HistoryStore};
 use crate::syntax::highlight_code;
 
@@ -73,6 +77,11 @@ pub struct ClippyState {
     pub compact: bool,
     pub more_open: bool,
     pub show_image_ocr: bool,
+    pub settings_open: bool,
+    pub settings_section: SettingsSection,
+    pub settings: SharedSettings,
+    pub settings_cache: AppSettings,
+    pub excluded_input: TextEdit,
     pub target_app: String,
     pub status_message: Option<String>,
     pub paused: Arc<AtomicBool>,
@@ -89,12 +98,14 @@ pub struct ClippyState {
 impl ClippyState {
     pub fn new(
         store: HistoryStore,
+        settings: SharedSettings,
         paused: Arc<AtomicBool>,
         last_written_rev: Arc<AtomicIsize>,
         me: Option<AppHandle<ClippyState>>,
     ) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
+        let settings_cache = settings.snapshot();
         let mut state = Self {
             ephemeral_secrets: Vec::new(),
             next_secret_seq: 1,
@@ -111,6 +122,11 @@ impl ClippyState {
             compact: false,
             more_open: false,
             show_image_ocr: false,
+            settings_open: false,
+            settings_section: SettingsSection::General,
+            settings,
+            settings_cache,
+            excluded_input: TextEdit::new(""),
             target_app: "App".into(),
             status_message: None,
             paused,
@@ -125,6 +141,66 @@ impl ClippyState {
         };
         state.refresh_from_store();
         state
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_cache = self.settings.snapshot();
+        self.settings_open = true;
+        self.more_open = false;
+        self.query.focused = false;
+    }
+
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.excluded_input.focused = false;
+        self.query.focused = true;
+    }
+
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut AppSettings)) {
+        self.settings_cache = self.settings.update(f);
+        self.store.set_max_unpinned(self.settings_cache.max_unpinned_items);
+    }
+
+    pub fn toggle_launch_at_login(&mut self) {
+        let desired = !self.settings_cache.launch_at_login;
+        match set_launch_at_login(desired) {
+            Ok(()) => {
+                self.update_settings(|cfg| cfg.launch_at_login = desired);
+                self.status_message = Some(
+                    if desired {
+                        "Launch at Login enabled"
+                    } else {
+                        "Launch at Login disabled"
+                    }
+                    .into(),
+                );
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Login item error: {err}"));
+            }
+        }
+    }
+
+    pub fn add_excluded_app(&mut self) {
+        let raw = self.excluded_input.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.excluded_input.clear();
+        self.update_settings(|cfg| {
+            if !cfg.excluded_apps.iter().any(|x| x.eq_ignore_ascii_case(&raw)) {
+                cfg.excluded_apps.push(raw.clone());
+            }
+        });
+        self.status_message = Some(format!("Excluded {raw} from capture"));
+    }
+
+    pub fn remove_excluded_app(&mut self, name: &str) {
+        let target = name.to_owned();
+        self.update_settings(|cfg| {
+            cfg.excluded_apps.retain(|x| !x.eq_ignore_ascii_case(&target));
+        });
+        self.status_message = Some(format!("Removed {target} from exclusions"));
     }
 
     pub fn refresh_from_store(&mut self) {
@@ -414,7 +490,8 @@ impl ClippyState {
             plain_override
         };
 
-        let (rev, outcome) = macos::perform_paste(&item, override_payload.as_deref(), direct_paste);
+        let effective_direct = direct_paste && self.settings_cache.paste_directly;
+        let (rev, outcome) = macos::perform_paste(&item, override_payload.as_deref(), effective_direct);
         self.last_written_rev.store(rev, Ordering::Release);
         if item.id & SECRET_ID_BIT != 0
             && let Some(sec) = self.ephemeral_secrets.iter_mut().find(|s| s.item.id == item.id)
@@ -597,6 +674,31 @@ fn format_count(n: usize) -> String {
 }
 
 fn handle_key(s: &mut ClippyState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command(',') {
+        if s.settings_open {
+            s.close_settings();
+        } else {
+            s.open_settings();
+        }
+        return true;
+    }
+    if s.settings_open {
+        return match &ev.key {
+            Key::Escape => {
+                s.close_settings();
+                true
+            }
+            Key::Tab => {
+                let idx = SettingsSection::ALL
+                    .iter()
+                    .position(|&sec| sec == s.settings_section)
+                    .unwrap_or(0);
+                s.settings_section = SettingsSection::ALL[(idx + 1) % SettingsSection::ALL.len()];
+                true
+            }
+            _ => false,
+        };
+    }
     if ev.is_command('p') {
         s.toggle_pin_selected();
         return true;
@@ -696,11 +798,11 @@ pub fn view(s: &ClippyState, cx: &mut Cx<ClippyState>) -> El {
     let now = now_unix();
     let selected = s.selected_item();
 
-    let (w, h) = if s.compact { (COMPACT_W, COMPACT_H) } else { (PANEL_W, PANEL_H) };
-
-    let header = build_header(s, &p);
-    let body = build_body(s, &p, selected, now);
-    let footer = build_footer(s, &p);
+    let (w, h) = if s.compact && !s.settings_open {
+        (COMPACT_W, COMPACT_H)
+    } else {
+        (PANEL_W, PANEL_H)
+    };
 
     // Specular Liquid Glass shell: translucent frost + top-down crystal sheen + gradient rim!
     let mut inner = col()
@@ -716,24 +818,35 @@ pub fn view(s: &ClippyState, cx: &mut Cx<ClippyState>) -> El {
             1.15,
             PI,
             [(0.0, p.rim_top), (0.32, p.rim_mid), (1.0, p.rim_bot)],
-        )
-        .child(header);
+        );
 
-    if s.compact {
-        inner = inner.child(build_compact_tabs(s, &p));
-    }
+    if s.settings_open {
+        inner = inner
+            .child(build_settings_header(&p))
+            .child(el().h(1.0).w_full().fill(p.divider))
+            .child(build_settings_body(s, &p))
+            .child(el().h(1.0).w_full().fill(p.divider))
+            .child(build_settings_footer(s, &p));
+    } else {
+        let header = build_header(s, &p);
+        let body = build_body(s, &p, selected, now);
+        let footer = build_footer(s, &p);
+        inner = inner.child(header);
+        if s.compact {
+            inner = inner.child(build_compact_tabs(s, &p));
+        }
+        inner = inner
+            .child(el().h(1.0).w_full().fill(p.divider))
+            .child(body)
+            .child(el().h(1.0).w_full().fill(p.divider))
+            .child(footer);
 
-    inner = inner
-        .child(el().h(1.0).w_full().fill(p.divider))
-        .child(body)
-        .child(el().h(1.0).w_full().fill(p.divider))
-        .child(footer);
-
-    if s.more_open
-        && !s.compact
-        && let Some(item) = selected
-    {
-        inner = inner.child(build_more_popover(item, &p));
+        if s.more_open
+            && !s.compact
+            && let Some(item) = selected
+        {
+            inner = inner.child(build_more_popover(item, &p));
+        }
     }
 
     let mut card = el()
@@ -901,7 +1014,18 @@ fn build_header(s: &ClippyState, p: &Palette) -> El {
         pin_btn = pin_btn.border(0.75, p.pin_gold.alpha(0.40));
     }
 
-    hdr.child(pin_btn)
+    let settings_btn = row()
+        .key("open-settings-btn")
+        .role("button")
+        .label("Settings (⌘,)")
+        .size(28.0, 28.0)
+        .center()
+        .radius(8.5)
+        .continuous_corners()
+        .child(icon(&icons::SETTINGS, 14.0).color(p.text_secondary))
+        .on_press(|s: &mut ClippyState| s.open_settings());
+
+    hdr.child(pin_btn).child(settings_btn)
 }
 
 fn build_tab_strip(s: &ClippyState, p: &Palette, key: &'static str) -> El {
@@ -2235,7 +2359,7 @@ fn build_footer(s: &ClippyState, p: &Palette) -> El {
     let hints = if s.compact {
         "↑↓ Move  ·  ↵ Paste  ·  Space Split"
     } else {
-        "↑↓ Navigate  ·  ⇧⌘V Toggle  ·  Space Compact  ·  ⌘K More"
+        "↑↓ Navigate  ·  ⇧⌘V Toggle  ·  ⌘, Settings  ·  ⌘K More"
     };
     let right_text = if s.paused.load(Ordering::Acquire) {
         "Capture paused".to_owned()
@@ -2259,6 +2383,650 @@ fn build_footer(s: &ClippyState, p: &Palette) -> El {
         .child(spacer())
         .child(
             text(right_text)
+                .font(TextStyle::new(10.6, 480.0))
+                .color(if s.status_message.is_some() { p.text_secondary } else { p.text_tertiary }),
+        )
+}
+
+// ── In-App Settings (`⌘,`) ────────────────────────────────────────────────────────────────────
+
+fn build_settings_header(p: &Palette) -> El {
+    let back_btn = row()
+        .key("settings-back")
+        .role("button")
+        .label("Back to clipboard")
+        .h(28.0)
+        .px(9.0)
+        .gap(4.0)
+        .center_y()
+        .radius(8.5)
+        .continuous_corners()
+        .fill(p.soft_btn_bg)
+        .border_linear_gradient(0.75, PI, [(0.0, p.soft_btn_rim), (1.0, Color::TRANSPARENT)])
+        .child(icon(&icons::CHEVRON_LEFT, 13.0).color(p.text_primary))
+        .child(text("Back").font(TextStyle::new(11.6, 520.0)).color(p.text_primary))
+        .on_press(|s: &mut ClippyState| s.close_settings());
+
+    let done_btn = row()
+        .key("settings-done")
+        .role("button")
+        .label("Done")
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(8.5)
+        .continuous_corners()
+        .fill(p.accent)
+        .gradient(p.accent_top, p.accent_bot)
+        .border_linear_gradient(
+            0.85,
+            PI,
+            [(0.0, Color::WHITE.alpha(0.35)), (1.0, Color::TRANSPARENT)],
+        )
+        .child(text("Done").font(TextStyle::new(11.6, 580.0)).color(Color::WHITE))
+        .on_press(|s: &mut ClippyState| s.close_settings());
+
+    row()
+        .key("settings-header")
+        .h(50.0)
+        .w_full()
+        .px(15.0)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .child(back_btn)
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(icon(&icons::SETTINGS, 14.5).color(p.text_secondary))
+                .child(text("Settings").font(TextStyle::new(14.0, 600.0)).color(p.text_primary)),
+        )
+        .child(spacer())
+        .child(done_btn)
+}
+
+fn build_settings_body(s: &ClippyState, p: &Palette) -> El {
+    let mut sidebar = col()
+        .key("settings-sidebar")
+        .w(176.0)
+        .h_full()
+        .padding(10.0)
+        .gap(4.0);
+
+    for sec in SettingsSection::ALL {
+        let active = s.settings_section == sec;
+        let (glyph, tint) = match sec {
+            SettingsSection::General => (&icons::MONITOR, p.accent),
+            SettingsSection::Privacy => (&icons::SHIELD, rgb_a(0xFB, 0x92, 0x3C, 1.0)),
+            SettingsSection::Storage => (&icons::DATABASE, rgb_a(0x34, 0xD3, 0x99, 1.0)),
+        };
+        let mut tab_row = row()
+            .key(format!("settings-sec-{}", sec.label()))
+            .role("tab")
+            .label(sec.label())
+            .h(36.0)
+            .w_full()
+            .px(10.0)
+            .gap(9.0)
+            .center_y()
+            .radius(10.0)
+            .continuous_corners()
+            .fill(if active { p.row_selected } else { Color::TRANSPARENT })
+            .child(icon(glyph, 14.0).color(if active { tint } else { p.text_secondary }))
+            .child(
+                text(sec.label())
+                    .font(TextStyle::new(12.2, if active { 580.0 } else { 460.0 }))
+                    .color(if active { p.text_primary } else { p.text_secondary }),
+            )
+            .on_press(move |s: &mut ClippyState| s.settings_section = sec);
+
+        if active {
+            tab_row = tab_row
+                .border_linear_gradient(0.75, PI, [(0.0, p.row_sel_rim), (1.0, Color::TRANSPARENT)])
+                .child(
+                    el().absolute(3.0, 9.0)
+                        .size(3.0, 18.0)
+                        .radius(1.5)
+                        .fill(tint),
+                );
+        }
+        sidebar = sidebar.child(tab_row);
+    }
+
+    let detail_content = match s.settings_section {
+        SettingsSection::General => build_settings_general(s, p),
+        SettingsSection::Privacy => build_settings_privacy(s, p),
+        SettingsSection::Storage => build_settings_storage(s, p),
+    };
+
+    let detail = col()
+        .key("settings-detail")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(p.stage_bg)
+        .child(
+            col()
+                .key("settings-detail-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(10.0)
+                .scroll(ScrollSpec::default())
+                .child(detail_content),
+        );
+
+    row()
+        .key("settings-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(sidebar)
+        .child(el().w(1.0).h_full().fill(p.divider))
+        .child(detail)
+}
+
+fn settings_card(key: &'static str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .padding(13.0)
+        .gap(9.0)
+        .radius(12.5)
+        .continuous_corners()
+        .fill(p.well_bg)
+        .border_linear_gradient(0.8, PI, [(0.0, p.well_rim_top), (1.0, p.well_rim_bot)])
+}
+
+fn toggle_switch(
+    key: &'static str,
+    on: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut ClippyState) + 'static,
+) -> El {
+    let track_fill = if on {
+        p.accent
+    } else if p.dark {
+        Color::WHITE.alpha(0.14)
+    } else {
+        Color::BLACK.alpha(0.14)
+    };
+    let knob_x = if on { 18.0 } else { 2.0 };
+    el().key(key)
+        .role("switch")
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(track_fill)
+        .border(0.6, if on { p.accent_top } else { p.divider })
+        .child(
+            el().absolute(knob_x, 2.0)
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(Color::WHITE)
+                .box_shadow(Shadow::core_animation(0.0, 1.0, 2.5, Color::BLACK.alpha(0.28))),
+        )
+        .on_press(on_press)
+}
+
+fn choice_pill(
+    key: String,
+    label: &str,
+    active: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut ClippyState) + 'static,
+) -> El {
+    let mut pill = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(25.0)
+        .px(9.5)
+        .center()
+        .radius(7.5)
+        .continuous_corners()
+        .fill(if active { p.accent.alpha(if p.dark { 0.28 } else { 0.18 }) } else { p.soft_btn_bg })
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, if active { 600.0 } else { 480.0 }))
+                .color(if active {
+                    if p.dark { Color::WHITE } else { p.accent }
+                } else {
+                    p.text_secondary
+                }),
+        )
+        .on_press(on_press);
+    if active {
+        pill = pill.border(0.8, p.accent.alpha(0.55));
+    } else {
+        pill = pill.border_linear_gradient(0.7, PI, [(0.0, p.soft_btn_rim), (1.0, Color::TRANSPARENT)]);
+    }
+    pill
+}
+
+fn build_settings_general(s: &ClippyState, p: &Palette) -> El {
+    let cfg = &s.settings_cache;
+    let trusted = macos::accessibility_trusted();
+    let green = rgb_a(0x34, 0xD3, 0x99, 1.0);
+    let amber = rgb_a(0xFB, 0x92, 0x3C, 1.0);
+
+    let login_card = settings_card("card-login", p).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Launch at Login")
+                            .font(TextStyle::new(12.6, 580.0))
+                            .color(p.text_primary),
+                    )
+                    .child(
+                        text("Start Clippy quietly in your menu bar when you sign in to macOS")
+                            .font(TextStyle::new(10.8, 430.0))
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(toggle_switch("sw-login", cfg.launch_at_login, p, |s| {
+                s.toggle_launch_at_login();
+            })),
+    );
+
+    let mut place_pills = row().gap(6.0).center_y();
+    for mode in PlacementMode::ALL {
+        let active = cfg.placement == mode;
+        place_pills = place_pills.child(choice_pill(
+            format!("place-{}", mode.short_label()),
+            mode.short_label(),
+            active,
+            p,
+            move |s| {
+                s.update_settings(|c| c.placement = mode);
+                s.status_message = Some(format!("Placement set to {}", mode.short_label()));
+            },
+        ));
+    }
+
+    let placement_card = settings_card("card-placement", p)
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("Window Placement")
+                        .font(TextStyle::new(12.6, 580.0))
+                        .color(p.text_primary),
+                )
+                .child(
+                    text(cfg.placement.description())
+                        .font(TextStyle::new(10.8, 430.0))
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(place_pills);
+
+    let mut paste_card = settings_card("card-paste", p).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Direct Auto-Paste on Return")
+                            .font(TextStyle::new(12.6, 580.0))
+                            .color(p.text_primary),
+                    )
+                    .child(
+                        text("Synthesize ⌘V straight into your active app instead of copying only")
+                            .font(TextStyle::new(10.8, 430.0))
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(toggle_switch("sw-paste", cfg.paste_directly, p, |s| {
+                s.update_settings(|c| c.paste_directly = !c.paste_directly);
+            })),
+    );
+
+    let ax_row = row()
+        .w_full()
+        .pt(4.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(if trusted { green } else { amber }),
+        )
+        .child(
+            text(if trusted {
+                "Accessibility permission granted"
+            } else {
+                "Accessibility needed for auto-paste & tab-title detection"
+            })
+            .font(TextStyle::new(10.6, 470.0))
+            .color(if trusted { green } else { amber }),
+        )
+        .child(spacer())
+        .children((!trusted).then(|| {
+            soft_action_button("btn-open-ax", "Enable Auto-Paste", p, |_, _| {
+                let _ = macos::request_accessibility_permission(true);
+            })
+        }));
+
+    paste_card = paste_card.child(el().h(1.0).w_full().fill(p.divider)).child(ax_row);
+
+    col()
+        .key("settings-general-col")
+        .w_full()
+        .gap(10.0)
+        .child(login_card)
+        .child(placement_card)
+        .child(paste_card)
+}
+
+fn build_settings_privacy(s: &ClippyState, p: &Palette) -> El {
+    let cfg = &s.settings_cache;
+
+    let protect_card = settings_card("card-secret-protect", p).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Protect Secrets & OTPs")
+                            .font(TextStyle::new(12.6, 580.0))
+                            .color(p.text_primary),
+                    )
+                    .child(
+                        text("Keep OTPs, API keys, and private keys strictly in RAM and masked")
+                            .font(TextStyle::new(10.8, 430.0))
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(toggle_switch("sw-secrets", cfg.secret_protection, p, |s| {
+                s.update_settings(|c| c.secret_protection = !c.secret_protection);
+            })),
+    );
+
+    let mut otp_pills = row().gap(5.0).center_y();
+    for mins in [5u64, 10, 15, 30] {
+        otp_pills = otp_pills.child(choice_pill(
+            format!("otp-ttl-{mins}"),
+            &format!("{mins}m"),
+            cfg.otp_ttl_mins == mins,
+            p,
+            move |s| {
+                s.update_settings(|c| c.otp_ttl_mins = mins);
+                s.status_message = Some(format!("OTP expiry set to {mins} minutes"));
+            },
+        ));
+    }
+
+    let mut sec_pills = row().gap(5.0).center_y();
+    for (mins, label) in [(15u64, "15m"), (30, "30m"), (60, "1h"), (120, "2h")] {
+        sec_pills = sec_pills.child(choice_pill(
+            format!("sec-ttl-{mins}"),
+            label,
+            cfg.secret_ttl_mins == mins,
+            p,
+            move |s| {
+                s.update_settings(|c| c.secret_ttl_mins = mins);
+                s.status_message = Some(format!("Secret expiry set to {label}"));
+            },
+        ));
+    }
+
+    let timers_card = settings_card("card-timers", p)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("OTP Auto-Clear")
+                        .font(TextStyle::new(12.0, 540.0))
+                        .color(p.text_primary),
+                )
+                .child(spacer())
+                .child(otp_pills),
+        )
+        .child(el().h(1.0).w_full().fill(p.divider))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Secret Auto-Clear")
+                        .font(TextStyle::new(12.0, 540.0))
+                        .color(p.text_primary),
+                )
+                .child(spacer())
+                .child(sec_pills),
+        );
+
+    let add_field = text_input(&s.excluded_input, TextStyle::new(11.8, 440.0).lh(18.0))
+        .key("excluded-app-input")
+        .label("Add excluded app")
+        .single_line()
+        .grow(1.0)
+        .min_w(80.0)
+        .color(p.text_primary)
+        .placeholder("App name or bundle ID (e.g. KeePassXC)…", p.text_tertiary)
+        .on_edit(|s: &mut ClippyState| &mut s.excluded_input)
+        .on_submit(|s: &mut ClippyState, _| s.add_excluded_app());
+
+    let mut chips = row().gap(6.0).center_y();
+    if cfg.excluded_apps.is_empty() {
+        chips = chips.child(
+            text("Built-in: 1Password, Bitwarden, Apple Passwords, Keychain")
+                .font(TextStyle::new(10.6, 440.0))
+                .color(p.text_tertiary),
+        );
+    } else {
+        for app_name in cfg.excluded_apps.iter().take(5) {
+            let remove_name = app_name.clone();
+            chips = chips.child(
+                row()
+                    .key(format!("excl-{app_name}"))
+                    .role("button")
+                    .h(22.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.5)
+                    .continuous_corners()
+                    .fill(p.soft_btn_bg)
+                    .border(0.6, p.divider)
+                    .child(text(app_name).font(TextStyle::new(10.6, 500.0)).color(p.text_primary))
+                    .child(text("×").font(TextStyle::new(11.0, 500.0)).color(p.text_tertiary))
+                    .on_press(move |s: &mut ClippyState| s.remove_excluded_app(&remove_name)),
+            );
+        }
+    }
+
+    let excl_card = settings_card("card-excluded", p)
+        .child(
+            text("Excluded Apps")
+                .font(TextStyle::new(12.4, 580.0))
+                .color(p.text_primary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(9.0)
+                        .center_y()
+                        .radius(8.0)
+                        .continuous_corners()
+                        .fill(if p.dark {
+                            Color::BLACK.alpha(0.24)
+                        } else {
+                            Color::BLACK.alpha(0.045)
+                        })
+                        .border(0.6, p.divider)
+                        .child(add_field),
+                )
+                .child(soft_action_button("btn-add-excl", "Add", p, |s, _| {
+                    s.add_excluded_app();
+                })),
+        )
+        .child(chips);
+
+    col()
+        .key("settings-privacy-col")
+        .w_full()
+        .gap(10.0)
+        .child(protect_card)
+        .child(timers_card)
+        .child(excl_card)
+}
+
+fn build_settings_storage(s: &ClippyState, p: &Palette) -> El {
+    let cfg = &s.settings_cache;
+
+    let mut cap_pills = row().gap(6.0).center_y();
+    for cap in [5_000usize, 25_000, 50_000, 0] {
+        let label = format_capacity(cap);
+        cap_pills = cap_pills.child(choice_pill(
+            format!("cap-{cap}"),
+            label,
+            cfg.max_unpinned_items == cap,
+            p,
+            move |s| {
+                s.update_settings(|c| c.max_unpinned_items = cap);
+                s.status_message = Some(format!("History capacity set to {label}"));
+            },
+        ));
+    }
+
+    let cap_card = settings_card("card-capacity", p)
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("Unpinned History Capacity")
+                        .font(TextStyle::new(12.6, 580.0))
+                        .color(p.text_primary),
+                )
+                .child(
+                    text(format!(
+                        "{} clips currently indexed in SQLite · Pinned clips are never pruned",
+                        format_count(s.all_total)
+                    ))
+                    .font(TextStyle::new(10.8, 430.0))
+                    .color(p.text_secondary)
+                    .wrap(),
+                ),
+        )
+        .child(cap_pills);
+
+    let wipe_secrets = row()
+        .key("btn-wipe-secrets")
+        .role("button")
+        .h(29.0)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.5)
+        .continuous_corners()
+        .fill(p.soft_btn_bg)
+        .border_linear_gradient(0.75, PI, [(0.0, p.soft_btn_rim), (1.0, Color::TRANSPARENT)])
+        .child(icon(&icons::SHIELD, 13.0).color(rgb_a(0xFB, 0x92, 0x3C, 1.0)))
+        .child(text("Wipe Protected Secrets").font(TextStyle::new(11.3, 520.0)).color(p.text_primary))
+        .on_press(|s: &mut ClippyState| {
+            s.clear_all_secrets();
+            s.status_message = Some("Wiped all protected secrets".into());
+        });
+
+    let clear_unpinned = row()
+        .key("btn-clear-unpinned")
+        .role("button")
+        .h(29.0)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.5)
+        .continuous_corners()
+        .fill(p.danger.alpha(0.15))
+        .border(0.75, p.danger.alpha(0.32))
+        .child(icon(&icons::TRASH, 12.5).color(p.danger))
+        .child(text("Clear Unpinned History").font(TextStyle::new(11.3, 520.0)).color(p.danger))
+        .on_press(|s: &mut ClippyState| {
+            s.store.clear_unpinned();
+            s.page_limit = FEED_PAGE_SIZE;
+            s.refresh_from_store();
+            s.status_message = Some("Cleared unpinned history".into());
+        });
+
+    let maint_card = settings_card("card-maint", p)
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("Storage Maintenance")
+                        .font(TextStyle::new(12.6, 580.0))
+                        .color(p.text_primary),
+                )
+                .child(
+                    text("~/Library/Application Support/Clippy/clippy.db")
+                        .font(TextStyle::new(10.6, 430.0).family(Family::SystemMono))
+                        .color(p.text_tertiary),
+                ),
+        )
+        .child(row().gap(8.0).center_y().child(wipe_secrets).child(clear_unpinned));
+
+    col()
+        .key("settings-storage-col")
+        .w_full()
+        .gap(10.0)
+        .child(cap_card)
+        .child(maint_card)
+}
+
+fn build_settings_footer(s: &ClippyState, p: &Palette) -> El {
+    let right = s
+        .status_message
+        .as_deref()
+        .unwrap_or("Saved automatically to settings.json");
+    row()
+        .key("settings-footer")
+        .h(30.0)
+        .w_full()
+        .px(15.0)
+        .center_y()
+        .child(
+            text("Esc Back  ·  Tab Section  ·  ⌘, Close Settings")
+                .font(TextStyle::new(10.6, 440.0))
+                .color(p.text_tertiary),
+        )
+        .child(spacer())
+        .child(
+            text(right)
                 .font(TextStyle::new(10.6, 480.0))
                 .color(if s.status_message.is_some() { p.text_secondary } else { p.text_tertiary }),
         )

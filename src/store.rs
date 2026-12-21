@@ -35,14 +35,14 @@ pub struct HistoryStore {
     root: PathBuf,
     images_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
-    max_unpinned: usize,
+    max_unpinned: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for HistoryStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HistoryStore")
             .field("root", &self.root)
-            .field("max_unpinned", &self.max_unpinned)
+            .field("max_unpinned", &self.max_unpinned())
             .finish()
     }
 }
@@ -65,7 +65,7 @@ impl HistoryStore {
             root: PathBuf::from("/tmp/clippy-mem"),
             images_dir: PathBuf::from("/tmp/clippy-mem/images"),
             conn: Arc::new(Mutex::new(conn)),
-            max_unpinned: DEFAULT_MAX_UNPINNED_ITEMS,
+            max_unpinned: Arc::new(std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_UNPINNED_ITEMS)),
         }
     }
 
@@ -87,7 +87,7 @@ impl HistoryStore {
             root: root.clone(),
             images_dir,
             conn: Arc::new(Mutex::new(conn)),
-            max_unpinned,
+            max_unpinned: Arc::new(std::sync::atomic::AtomicUsize::new(max_unpinned)),
         };
 
         // One-time migration from legacy history.json if present.
@@ -104,6 +104,14 @@ impl HistoryStore {
         }
 
         store
+    }
+
+    pub fn max_unpinned(&self) -> usize {
+        self.max_unpinned.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_max_unpinned(&self, limit: usize) {
+        self.max_unpinned.store(limit, std::sync::atomic::Ordering::Release);
     }
 
     pub fn save_image_blob(&self, hash: u64, png_bytes: &[u8]) -> Option<PathBuf> {
@@ -202,12 +210,13 @@ impl HistoryStore {
         };
 
         // Prune oldest unpinned items only when max_unpinned > 0.
-        if self.max_unpinned > 0 {
+        let max_unpinned = self.max_unpinned();
+        if max_unpinned > 0 {
             let unpinned_count: i64 = tx
                 .query_row("SELECT COUNT(*) FROM clips WHERE pinned = 0", [], |r| r.get(0))
                 .unwrap_or(0);
-            if unpinned_count as usize > self.max_unpinned {
-                let excess = unpinned_count - self.max_unpinned as i64;
+            if unpinned_count as usize > max_unpinned {
+                let excess = unpinned_count - max_unpinned as i64;
                 let mut stale_ids = Vec::new();
                 let mut stale_blobs = Vec::new();
                 if let Ok(mut stmt) = tx.prepare(

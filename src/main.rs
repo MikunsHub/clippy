@@ -5,6 +5,7 @@ mod macos;
 mod model;
 mod ocr;
 mod secrets;
+mod settings;
 mod store;
 mod syntax;
 mod ui;
@@ -14,16 +15,41 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    Align, App, AppHandle, AppSpec, DisplayTarget, OverlayPlacement, RunOptions, ScreenEdge,
-    Tray, TrayEvent, TrayItem, TraySpec, Tx, WindowOptions, WindowSpec,
+    Align, App, AppHandle, AppSpec, DisplayTarget, NativeDisplayId, OverlayPlacement, RunOptions,
+    ScreenEdge, Tray, TrayEvent, TrayItem, TraySpec, Tx, WindowOptions, WindowSpec,
 };
 
+use crate::settings::{AppSettings, PlacementMode, SettingsSection, SharedSettings};
 use crate::store::{FEED_PAGE_SIZE, HistoryStore, demo_items};
 use crate::ui::{ClippyState, WINDOW_SIZE};
+
+fn resolve_placement(mode: PlacementMode) -> (DisplayTarget, OverlayPlacement) {
+    let top_centered = OverlayPlacement::Edge {
+        edge: ScreenEdge::Top,
+        margin: 132.0,
+        align: Align::Center,
+        inset: 0.0,
+    };
+    match mode {
+        PlacementMode::ActiveDisplay => {
+            let target = macos::active_display_id()
+                .map(|id| DisplayTarget::Native(NativeDisplayId::MacOS(id)))
+                .unwrap_or(DisplayTarget::UnderPointer);
+            (target, top_centered)
+        }
+        PlacementMode::CursorDisplay => (DisplayTarget::UnderPointer, top_centered),
+        PlacementMode::AtCursor => (
+            DisplayTarget::UnderPointer,
+            OverlayPlacement::AtPointer { offset: (-338.0, 16.0) },
+        ),
+        PlacementMode::PrimaryDisplay => (DisplayTarget::Primary, top_centered),
+    }
+}
 
 fn toggle_panel(s: &mut ClippyState, tx: &mut Tx) {
     let Some(me) = s.me.clone() else { return };
     if me.is_visible() {
+        s.settings_open = false;
         tx.close_window();
         return;
     }
@@ -31,6 +57,8 @@ fn toggle_panel(s: &mut ClippyState, tx: &mut Tx) {
     if !front.name.eq_ignore_ascii_case("clippy") {
         s.target_app = front.name;
     }
+    s.settings_cache = s.settings.snapshot();
+    s.settings_open = false;
     s.query.clear();
     s.query.focused = true;
     s.more_open = false;
@@ -40,15 +68,8 @@ fn toggle_panel(s: &mut ClippyState, tx: &mut Tx) {
     s.page_limit = FEED_PAGE_SIZE;
     s.refresh_from_store();
 
-    me.place(
-        DisplayTarget::Primary,
-        OverlayPlacement::Edge {
-            edge: ScreenEdge::Top,
-            margin: 132.0,
-            align: Align::Center,
-            inset: 0.0,
-        },
-    );
+    let (target, placement) = resolve_placement(s.settings_cache.placement);
+    me.place(target, placement);
     if let Some(token) = tx.activation_token() {
         me.activate(token);
     } else {
@@ -59,6 +80,8 @@ fn toggle_panel(s: &mut ClippyState, tx: &mut Tx) {
 fn tray_menu(paused: bool, secret_protection: bool, trusted: bool) -> Vec<TrayItem> {
     let mut items = vec![
         TrayItem::action("open", "Open Clippy (⇧⌘V)"),
+        TrayItem::action("settings", "Settings… (⌘,)"),
+        TrayItem::Separator,
         TrayItem::check("pause", "Pause Capture", paused),
         TrayItem::check("secret_protection", "Protect Secrets & OTPs", secret_protection),
         TrayItem::action("wipe_secrets", "Wipe Protected Secrets Now"),
@@ -78,9 +101,9 @@ fn tray_menu(paused: bool, secret_protection: bool, trusted: bool) -> Vec<TrayIt
 fn start_clipboard_watcher(
     handle: AppHandle<ClippyState>,
     store: HistoryStore,
+    settings: SharedSettings,
     ocr_queue: ocr::OcrQueue,
     paused: Arc<AtomicBool>,
-    secret_protection: Arc<AtomicBool>,
     last_written_rev: Arc<AtomicIsize>,
 ) {
     // Lazily backfill Apple Vision OCR for up to 24 recent un-scanned screenshots on launch.
@@ -117,10 +140,11 @@ fn start_clipboard_watcher(
         };
 
         // Seed initial current clipboard on launch if present & not concealed.
-        if !paused.load(Ordering::Acquire)
-            && let Some(captured) = macos::capture_pasteboard(&store, secret_protection.load(Ordering::Acquire))
-        {
-            dispatch(captured, &store, &ocr_queue, &handle);
+        if !paused.load(Ordering::Acquire) {
+            let cfg = settings.snapshot();
+            if let Some(captured) = macos::capture_pasteboard(&store, &cfg) {
+                dispatch(captured, &store, &ocr_queue, &handle);
+            }
         }
         let mut last_seen = macos::pasteboard_change_count();
         let mut ticks: u32 = 0;
@@ -145,7 +169,8 @@ fn start_clipboard_watcher(
             if cur == last_written_rev.load(Ordering::Acquire) {
                 continue;
             }
-            if let Some(captured) = macos::capture_pasteboard(&store, secret_protection.load(Ordering::Acquire)) {
+            let cfg = settings.snapshot();
+            if let Some(captured) = macos::capture_pasteboard(&store, &cfg) {
                 dispatch(captured, &store, &ocr_queue, &handle);
             }
         }
@@ -176,8 +201,13 @@ fn main() {
 
     rune::run_windows_with(RunOptions { accessory: !headless }, move |_| {
         let store = if headless { seed_demo_store() } else { HistoryStore::open_default() };
+        let settings = if headless {
+            SharedSettings::in_memory(AppSettings::default())
+        } else {
+            SharedSettings::load_default()
+        };
+        store.set_max_unpinned(settings.snapshot().max_unpinned_items);
         let paused = Arc::new(AtomicBool::new(false));
-        let secret_protection = Arc::new(AtomicBool::new(true));
         let last_written_rev = Arc::new(AtomicIsize::new(isize::MIN));
 
         let spec = AppSpec::<ClippyState> {
@@ -360,6 +390,29 @@ fn main() {
                     s.force_dark = Some(true);
                     s.headless_scene = true;
                 }),
+                ("demo-settings", |s| {
+                    s.store = seed_demo_store();
+                    s.refresh_from_store();
+                    s.settings_cache.launch_at_login = true;
+                    s.settings_cache.placement = PlacementMode::ActiveDisplay;
+                    s.settings_cache.paste_directly = true;
+                    s.settings_section = SettingsSection::General;
+                    s.settings_open = true;
+                    s.force_dark = Some(true);
+                    s.headless_scene = true;
+                }),
+                ("demo-settings-privacy", |s| {
+                    s.store = seed_demo_store();
+                    s.refresh_from_store();
+                    s.settings_cache.secret_protection = true;
+                    s.settings_cache.otp_ttl_mins = 10;
+                    s.settings_cache.secret_ttl_mins = 30;
+                    s.settings_cache.excluded_apps = vec!["KeePassXC".into(), "Authy".into()];
+                    s.settings_section = SettingsSection::Privacy;
+                    s.settings_open = true;
+                    s.force_dark = Some(true);
+                    s.headless_scene = true;
+                }),
                 ("demo-ocr", |s| {
                     let store = seed_demo_store();
                     let now = model::now_unix();
@@ -445,6 +498,7 @@ fn main() {
         let handle = app.handle();
 
         let store_init = store.clone();
+        let settings_init = settings.clone();
         let paused_init = paused.clone();
         let rev_init = last_written_rev.clone();
         let me_init = handle.clone();
@@ -453,6 +507,7 @@ fn main() {
             .init(move || {
                 let mut state = ClippyState::new(
                     store_init.clone(),
+                    settings_init.clone(),
                     paused_init.clone(),
                     rev_init.clone(),
                     Some(me_init.clone()),
@@ -464,6 +519,7 @@ fn main() {
             .on_focus(|s, focused, tx| {
                 if !focused {
                     s.revealed_secret_id = None;
+                    s.settings_open = false;
                     tx.close_window();
                 }
             });
@@ -473,11 +529,20 @@ fn main() {
             start_clipboard_watcher(
                 handle.clone(),
                 store.clone(),
+                settings.clone(),
                 ocr_queue,
                 paused.clone(),
-                secret_protection.clone(),
                 last_written_rev.clone(),
             );
+
+            // If Accessibility isn't granted yet and auto-paste is on, trigger macOS's native
+            // Accessibility prompt once so Clippy registers itself directly in Privacy & Security.
+            if settings.snapshot().paste_directly && !macos::accessibility_trusted() {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(450));
+                    let _ = macos::request_accessibility_permission(false);
+                });
+            }
 
             // Show the panel once briefly after startup so launching Clippy gives immediate visual confirmation.
             let startup_handle = handle.clone();
@@ -488,12 +553,12 @@ fn main() {
 
             let tray_handle = handle.clone();
             let tray_paused = paused.clone();
-            let tray_secret = secret_protection.clone();
+            let tray_settings = settings.clone();
             let tray_ref = tray_slot_run.clone();
             let trusted = macos::accessibility_trusted();
             let tray_spec = TraySpec::new("app.clippy.tray", "Clippy", icons::paperclip_tray_icon(false))
                 .tooltip("Clippy — Press ⇧⌘V to open")
-                .menu(tray_menu(false, true, trusted));
+                .menu(tray_menu(false, settings.snapshot().secret_protection, trusted));
 
             if let Ok(tray) = Tray::new(tray_spec, move |event| match event {
                 TrayEvent::Activate { token } => {
@@ -504,21 +569,17 @@ fn main() {
                             if !front.name.eq_ignore_ascii_case("clippy") {
                                 s.target_app = front.name;
                             }
+                            s.settings_cache = s.settings.snapshot();
+                            s.settings_open = false;
                             s.query.clear();
                             s.query.focused = true;
                             s.more_open = false;
                             s.page_limit = FEED_PAGE_SIZE;
                             s.refresh_from_store();
                             if let Some(me) = &s.me {
-                                me.place(
-                                    DisplayTarget::Primary,
-                                    OverlayPlacement::Edge {
-                                        edge: ScreenEdge::Top,
-                                        margin: 132.0,
-                                        align: Align::Center,
-                                        inset: 0.0,
-                                    },
-                                );
+                                let (target, placement) =
+                                    resolve_placement(s.settings_cache.placement);
+                                me.place(target, placement);
                                 me.activate(t);
                             }
                         } else {
@@ -528,6 +589,17 @@ fn main() {
                 }
                 TrayEvent::Menu(id) => match id.as_str() {
                     "open" => tray_handle.update(toggle_panel),
+                    "settings" => tray_handle.update(|s, tx| {
+                        let Some(me) = s.me.clone() else { return };
+                        s.open_settings();
+                        let (target, placement) = resolve_placement(s.settings_cache.placement);
+                        me.place(target, placement);
+                        if let Some(token) = tx.activation_token() {
+                            me.activate(token);
+                        } else {
+                            me.open();
+                        }
+                    }),
                     "pause" => {
                         let next = !tray_paused.fetch_xor(true, Ordering::AcqRel);
                         if let Ok(guard) = tray_ref.lock()
@@ -536,7 +608,7 @@ fn main() {
                             let _ = t.set_icon(icons::paperclip_tray_icon(next));
                             t.set_menu(tray_menu(
                                 next,
-                                tray_secret.load(Ordering::Acquire),
+                                tray_settings.snapshot().secret_protection,
                                 macos::accessibility_trusted(),
                             ));
                             t.set_tooltip(if next {
@@ -548,16 +620,21 @@ fn main() {
                         tray_handle.update(|s, _| s.status_message = None);
                     }
                     "secret_protection" => {
-                        let next = !tray_secret.fetch_xor(true, Ordering::AcqRel);
+                        let updated = tray_settings.update(|cfg| {
+                            cfg.secret_protection = !cfg.secret_protection;
+                        });
                         if let Ok(guard) = tray_ref.lock()
                             && let Some(t) = guard.as_ref()
                         {
                             t.set_menu(tray_menu(
                                 tray_paused.load(Ordering::Acquire),
-                                next,
+                                updated.secret_protection,
                                 macos::accessibility_trusted(),
                             ));
                         }
+                        tray_handle.update(move |s, _| {
+                            s.settings_cache = updated;
+                        });
                     }
                     "wipe_secrets" => {
                         tray_handle.update(|s, _| {
@@ -566,7 +643,7 @@ fn main() {
                         });
                     }
                     "accessibility" => {
-                        macos::open_accessibility_settings();
+                        let _ = macos::request_accessibility_permission(true);
                     }
                     "clear" => {
                         tray_handle.update(|s, _| {
