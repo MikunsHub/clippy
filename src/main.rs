@@ -1,6 +1,7 @@
 //! Clippy — Native macOS clipboard manager built with Rune + SQLite FTS5.
 
 mod icons;
+mod link_preview;
 mod macos;
 mod model;
 mod ocr;
@@ -413,6 +414,24 @@ fn main() {
                     s.force_dark = Some(true);
                     s.headless_scene = true;
                 }),
+                ("demo-link", |s| {
+                    s.store = seed_demo_store();
+                    s.refresh_from_store();
+                    if let Some(id) = s.visible_items.iter().find(|i| matches!(i.kind, model::ClipKind::Link { .. })).map(|i| i.id) {
+                        let preview = link_preview::LinkPreview {
+                            title: "anomalyco/rune: GPU-rendered native UI for Rust".into(),
+                            description: "A native UI toolkit that renders on Metal, with macOS Liquid Glass, springs, and text layout built in.".into(),
+                            site_name: "GitHub".into(),
+                            image_path: None,
+                        };
+                        s.store.save_link_preview(id, &preview, None);
+                        s.selected_id = Some(id);
+                        s.refresh_from_store();
+                    }
+                    s.target_app = "Notes".into();
+                    s.force_dark = Some(true);
+                    s.headless_scene = true;
+                }),
                 ("demo-ocr", |s| {
                     let store = seed_demo_store();
                     let now = model::now_unix();
@@ -502,6 +521,8 @@ fn main() {
         let paused_init = paused.clone();
         let rev_init = last_written_rev.clone();
         let me_init = handle.clone();
+        let link_queue = (!headless)
+            .then(|| link_preview::LinkPreviewQueue::spawn(store.clone(), handle.clone()));
 
         let app = app
             .init(move || {
@@ -513,6 +534,7 @@ fn main() {
                     Some(me_init.clone()),
                 );
                 state.target_app = macos::frontmost_app().name;
+                state.link_queue = link_queue.clone();
                 state
             })
             .global_shortcut("cmd+shift+v", toggle_panel)

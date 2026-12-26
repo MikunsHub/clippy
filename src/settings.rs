@@ -86,6 +86,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     pub paste_directly: bool,
     pub secret_protection: bool,
+    /// Fetch page titles and images for selected links (contacts the linked site).
+    pub link_previews: bool,
     /// Auto-clear timeout in minutes for one-time codes (OTPs).
     pub otp_ttl_mins: u64,
     /// Auto-clear timeout in minutes for API keys, private keys, tokens, passwords.
@@ -103,6 +105,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             paste_directly: true,
             secret_protection: true,
+            link_previews: true,
             otp_ttl_mins: (crate::secrets::SecretKind::Otp.ttl().as_secs() / 60).max(1),
             secret_ttl_mins: (crate::secrets::SecretKind::ApiKey.ttl().as_secs() / 60).max(1),
             max_unpinned_items: DEFAULT_MAX_UNPINNED_ITEMS,
@@ -325,6 +328,7 @@ mod tests {
         s.otp_ttl_mins = 15;
         s.secret_ttl_mins = 60;
         s.max_unpinned_items = 25_000;
+        s.link_previews = false;
         s.excluded_apps = vec!["KeePassXC".into()];
         s.save_to(&path).expect("save settings");
 

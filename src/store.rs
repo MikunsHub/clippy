@@ -4,12 +4,14 @@
 //! queries, lazy full-payload loading so large pasted blobs never bloat list RAM, content-addressed
 //! image storage, and automatic orphaned-blob cleanup.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::link_preview::LinkPreview;
 use crate::model::{ClipItem, ClipKind, FilterTab, classify_text, hash_bytes, now_unix, truncate_chars};
 
 /// Default unpinned history capacity (50,000 entries; pinned entries are never pruned).
@@ -24,6 +26,8 @@ pub const FEED_PAGE_SIZE: usize = 120;
 pub struct QueryPage {
     /// Lightweight metadata items (their `full_text` holds only a short snippet until selected).
     pub items: Vec<ClipItem>,
+    /// Cached link previews for the clips in `items`, keyed by clip ID.
+    pub link_previews: HashMap<u64, LinkPreview>,
     /// Total rows matching the active tab/pin/search filter across the entire history.
     pub matching_total: usize,
     /// Total rows stored across the entire history.
@@ -240,6 +244,7 @@ impl HistoryStore {
                 for sid in stale_ids {
                     let _ = tx.execute("DELETE FROM clips_fts WHERE rowid = ?1", params![sid]);
                     let _ = tx.execute("DELETE FROM clips WHERE id = ?1", params![sid]);
+                    stale_blobs.push(self.preview_image_path(sid as u64));
                 }
                 for blob in stale_blobs {
                     let _ = fs::remove_file(blob);
@@ -316,6 +321,33 @@ impl HistoryStore {
         let _ = tx.commit();
     }
 
+    /// Clip IDs are never reused, so each preview image is named after the clip that owns it.
+    fn preview_image_path(&self, id: u64) -> PathBuf {
+        self.root.join("previews").join(id.to_string())
+    }
+
+    /// Caches a fetched link preview. Does nothing if the clip was deleted during the fetch.
+    pub fn save_link_preview(&self, id: u64, preview: &LinkPreview, image: Option<&[u8]>) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let exists = conn
+            .query_row("SELECT 1 FROM clips WHERE id = ?1", params![id as i64], |_| Ok(()))
+            .is_ok();
+        if !exists {
+            return;
+        }
+        let image_path = image.and_then(|bytes| {
+            let path = self.preview_image_path(id);
+            fs::create_dir_all(path.parent()?).ok()?;
+            fs::write(&path, bytes).ok()?;
+            Some(path.to_string_lossy().into_owned())
+        });
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO link_previews (clip_id, title, description, site_name, image_path)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id as i64, preview.title, preview.description, preview.site_name, image_path],
+        );
+    }
+
     /// Returns recent image clips that have not yet been scanned by Apple Vision OCR.
     pub fn pending_ocr_images(&self, limit: usize) -> Vec<(u64, PathBuf)> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,6 +415,7 @@ impl HistoryStore {
         if let Some(p) = blob {
             let _ = fs::remove_file(p);
         }
+        let _ = fs::remove_file(self.preview_image_path(id));
     }
 
     /// Clears all unpinned clips and removes their orphaned image blobs.
@@ -399,6 +432,13 @@ impl HistoryStore {
                     blobs.push(blob_path);
                 }
             }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.image_path FROM link_previews p JOIN clips c ON c.id = p.clip_id
+             WHERE c.pinned = 0 AND p.image_path IS NOT NULL",
+        ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            blobs.extend(rows.flatten().map(PathBuf::from));
         }
         if let Ok(tx) = conn.transaction() {
             let _ = tx.execute(
@@ -466,6 +506,8 @@ impl HistoryStore {
                         "(c.title LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
                          OR c.snippet LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
                          OR c.source_app LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
+                         OR lp.title LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
+                         OR lp.description LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE \
                          OR COALESCE(p.full_text, '') LIKE ?{idx} ESCAPE '\\' COLLATE NOCASE)"
                     ));
                 }
@@ -473,9 +515,10 @@ impl HistoryStore {
         }
 
         let from_sql = if join_payloads {
-            "FROM clips c LEFT JOIN clip_payloads p ON p.clip_id = c.id"
+            "FROM clips c LEFT JOIN link_previews lp ON lp.clip_id = c.id
+             LEFT JOIN clip_payloads p ON p.clip_id = c.id"
         } else {
-            "FROM clips c"
+            "FROM clips c LEFT JOIN link_previews lp ON lp.clip_id = c.id"
         };
         let where_sql = if where_clauses.is_empty() {
             String::new()
@@ -497,7 +540,8 @@ impl HistoryStore {
 
         let select_sql = format!(
             "SELECT c.id, c.content_hash, c.kind_json, c.title, c.snippet, c.source_app,
-                    c.source_bundle_id, c.created_at, c.updated_at, c.pinned, c.repeat_count
+                    c.source_bundle_id, c.created_at, c.updated_at, c.pinned, c.repeat_count,
+                    lp.clip_id, lp.title, lp.description, lp.site_name, lp.image_path
              {from_sql}
              {where_sql}
              ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC
@@ -505,6 +549,7 @@ impl HistoryStore {
         );
 
         let mut items = Vec::new();
+        let mut link_previews = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(&select_sql)
             && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(select_binds.iter()), |r| {
                 let kind_json: String = r.get(2)?;
@@ -514,7 +559,16 @@ impl HistoryStore {
                     lines: 1,
                 });
                 let snippet: String = r.get(4)?;
-                Ok(ClipItem {
+                let preview = match r.get::<_, Option<i64>>(11)? {
+                    Some(_) => Some(LinkPreview {
+                        title: r.get(12)?,
+                        description: r.get(13)?,
+                        site_name: r.get(14)?,
+                        image_path: r.get::<_, Option<String>>(15)?.map(PathBuf::from),
+                    }),
+                    None => None,
+                };
+                let item = ClipItem {
                     id: r.get::<_, i64>(0)? as u64,
                     content_hash: r.get::<_, i64>(1)? as u64,
                     kind,
@@ -526,15 +580,19 @@ impl HistoryStore {
                     updated_at: r.get::<_, i64>(8)? as u64,
                     pinned: r.get::<_, i64>(9)? != 0,
                     repeat_count: r.get::<_, i64>(10)? as u32,
-                })
+                };
+                Ok((item, preview))
             })
         {
-            for item in rows.flatten() {
+            for (item, preview) in rows.flatten() {
+                if let Some(preview) = preview {
+                    link_previews.insert(item.id, preview);
+                }
                 items.push(item);
             }
         }
 
-        QueryPage { items, matching_total, all_total }
+        QueryPage { items, link_previews, matching_total, all_total }
     }
 }
 
@@ -565,6 +623,14 @@ fn init_schema(conn: &Connection) {
          CREATE TABLE IF NOT EXISTS clip_payloads (
              clip_id   INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
              full_text TEXT
+         );
+
+         CREATE TABLE IF NOT EXISTS link_previews (
+             clip_id     INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+             title       TEXT NOT NULL,
+             description TEXT NOT NULL,
+             site_name   TEXT NOT NULL,
+             image_path  TEXT
          );
 
          CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(
@@ -894,6 +960,49 @@ mod tests {
         let sub_page = store.query(FilterTab::All, false, "884", 10);
         assert_eq!(sub_page.matching_total, 1);
         assert_eq!(sub_page.items[0].id, id);
+    }
+
+    #[test]
+    fn link_previews_are_searchable_and_removed_with_their_clip() {
+        let root = std::env::temp_dir().join(format!("clippy-preview-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = HistoryStore::open_at(root.clone());
+        let link = demo_items().into_iter().find(|i| matches!(i.kind, ClipKind::Link { .. })).unwrap();
+        let preview = LinkPreview {
+            title: "Never Gonna Give You Up".into(),
+            description: "Rick Astley".into(),
+            site_name: "Spotify".into(),
+            image_path: None,
+        };
+        let image = |id: u64| root.join("previews").join(id.to_string());
+
+        let id = store.upsert(&link);
+        store.save_link_preview(id, &preview, Some(b"image"));
+        let page = store.query(FilterTab::All, false, "astley", 10);
+        assert_eq!(page.matching_total, 1);
+        assert_eq!(page.link_previews[&id].title, preview.title);
+        assert_eq!(page.link_previews[&id].image_path, Some(image(id)));
+
+        store.delete(id);
+        assert!(!image(id).exists());
+        store.save_link_preview(id, &preview, Some(b"image"));
+        assert!(!image(id).exists(), "a late fetch must not recreate a deleted clip's image");
+
+        let id = store.upsert(&link);
+        store.save_link_preview(id, &preview, Some(b"image"));
+        assert!(image(id).exists());
+        store.clear_unpinned();
+        assert!(!image(id).exists());
+
+        store.set_max_unpinned(1);
+        let id = store.upsert(&link);
+        store.save_link_preview(id, &preview, Some(b"image"));
+        let mut newer = demo_items().remove(0);
+        newer.pinned = false;
+        newer.updated_at = link.updated_at + 1;
+        store.upsert(&newer);
+        assert!(!image(id).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

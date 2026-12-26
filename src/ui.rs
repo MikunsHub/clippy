@@ -4,7 +4,7 @@
 //! `border_linear_gradient` rims + Oklab-sprung `radial_gradient` ambient stage lighting,
 //! backed by SQLite FTS5 indexed paging and lazy payload loading for 50,000+ clips.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use rune::{
 };
 
 use crate::icons;
+use crate::link_preview::{LinkPreview, LinkPreviewQueue, is_previewable};
 use crate::macos::{self, PasteOutcome};
 use crate::model::{
     ClipItem, ClipKind, FilterTab, color_to_oklch, color_to_rgb_string, color_to_swiftui,
@@ -90,7 +91,9 @@ pub struct ClippyState {
     pub me: Option<AppHandle<ClippyState>>,
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<PathBuf, Image>,
-    pub image_lru: VecDeque<PathBuf>,
+    pub link_previews: HashMap<u64, LinkPreview>,
+    /// Absent in headless snapshots, which never touch the network.
+    pub link_queue: Option<LinkPreviewQueue>,
     pub force_dark: Option<bool>,
     pub headless_scene: bool,
 }
@@ -135,7 +138,8 @@ impl ClippyState {
             me,
             image_cache: None,
             loaded_images: HashMap::new(),
-            image_lru: VecDeque::new(),
+            link_previews: HashMap::new(),
+            link_queue: None,
             force_dark: None,
             headless_scene: false,
         };
@@ -206,10 +210,10 @@ impl ClippyState {
     pub fn refresh_from_store(&mut self) {
         let page = self.store.query(self.tab, self.pinned_only, &self.query.text, self.page_limit);
         self.visible_items = page.items;
+        self.link_previews = page.link_previews;
         self.matching_total = page.matching_total;
         self.all_total = page.all_total;
         self.ensure_valid_selection();
-        self.sync_image_cache();
     }
 
     /// Called by the background Apple Vision OCR worker when a screenshot finishes indexing.
@@ -243,20 +247,22 @@ impl ClippyState {
 
     pub fn sync_image_cache(&mut self) {
         let Some(cache) = &self.image_cache else { return };
-        for item in &self.visible_items {
-            if let ClipKind::Image { blob_path, .. } = &item.kind
-                && blob_path.exists()
-                && !self.loaded_images.contains_key(blob_path)
-            {
-                let img = cache.file(blob_path, 360.0, 2.0);
-                self.loaded_images.insert(blob_path.clone(), img);
-                self.image_lru.push_back(blob_path.clone());
-                while self.image_lru.len() > MAX_CACHED_IMAGES {
-                    if let Some(evicted) = self.image_lru.pop_front() {
-                        self.loaded_images.remove(&evicted);
-                    }
-                }
+        // The selected clip comes first so its image is always within the cap.
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        for item in self.selected_item().into_iter().chain(&self.visible_items) {
+            if wanted.len() == MAX_CACHED_IMAGES {
+                break;
             }
+            if let Some(path) = self.image_path(item)
+                && !wanted.contains(path)
+                && (self.loaded_images.contains_key(path) || path.is_file())
+            {
+                wanted.push(path.clone());
+            }
+        }
+        self.loaded_images.retain(|path, _| wanted.contains(path));
+        for path in wanted {
+            self.loaded_images.entry(path).or_insert_with_key(|path| cache.file(path, 360.0, 2.0));
         }
     }
 
@@ -385,7 +391,42 @@ impl ClippyState {
         item.full_text.as_deref().unwrap_or(&item.title)
     }
 
+    /// Loads everything the preview stage needs for the current selection.
     fn load_selected_payload(&mut self) {
+        self.load_selected_text();
+        self.sync_image_cache();
+        if let Some(queue) = &self.link_queue
+            && let Some(item) = self.selected_item()
+            && let ClipKind::Link { url, .. } = &item.kind
+            && self.wants_link_preview(item.id, url)
+        {
+            queue.request(item.id, url);
+        }
+    }
+
+    fn wants_link_preview(&self, id: u64, url: &str) -> bool {
+        self.settings_cache.link_previews && !self.link_previews.contains_key(&id) && is_previewable(url)
+    }
+
+    fn is_link_preview_loading(&self, id: u64, url: &str) -> bool {
+        self.link_queue.as_ref().is_some_and(|queue| !queue.has_failed(id))
+            && self.wants_link_preview(id, url)
+    }
+
+    /// Returns a clip's decoded thumbnail: the image itself, or a link's preview image.
+    fn loaded_image(&self, item: &ClipItem) -> Option<&Image> {
+        self.loaded_images.get(self.image_path(item)?).filter(|image| image.size().is_some())
+    }
+
+    fn image_path<'a>(&'a self, item: &'a ClipItem) -> Option<&'a PathBuf> {
+        match &item.kind {
+            ClipKind::Image { blob_path, .. } => Some(blob_path),
+            ClipKind::Link { .. } => self.link_previews.get(&item.id)?.image_path.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn load_selected_text(&mut self) {
         let Some(id) = self.selected_id else {
             self.selected_payload = None;
             return;
@@ -1263,7 +1304,13 @@ fn feed_row(
     }
 
     let max_title = if s.compact { 30 } else { 22 };
-    let display_title = truncate_chars(&item.title, max_title);
+    let title = s
+        .link_previews
+        .get(&item.id)
+        .map(|preview| preview.title.as_str())
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&item.title);
+    let display_title = truncate_chars(title, max_title);
     let display_sub = truncate_chars(&sub, if s.compact { 36 } else { 31 });
 
     let text_col = col()
@@ -1316,6 +1363,11 @@ fn build_leading_tile(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
             .fill(p.tile_bg)
             .border(0.6, p.tile_border)
             .child(icon(&icons::CODE, 14.0).color(rgb_a(0x60, 0xA5, 0xFA, 1.0))),
+        ClipKind::Link { .. } if s.loaded_image(item).is_some() => tile
+            .clip_rounded(8.0)
+            .children(s.loaded_image(item).map(|img| {
+                el().size(28.0, 28.0).pixels_fit(img.pixels(), SurfaceFit::Fill)
+            })),
         ClipKind::Link { .. } => tile
             .fill(p.tile_bg)
             .border(0.6, p.tile_border)
@@ -1766,6 +1818,11 @@ fn build_hero_preview(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                 img_box
             }
         }
+        ClipKind::Link { host, url, .. }
+            if s.link_previews.get(&item.id).is_some_and(|preview| !preview.title.is_empty()) =>
+        {
+            build_link_preview(s, item, &s.link_previews[&item.id], host, url, p)
+        }
         ClipKind::Link { host, url, has_tracking } => glass_well("hero-link", p)
             .padding(16.0)
             .gap(10.0)
@@ -1797,8 +1854,14 @@ fn build_hero_preview(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                     .font(TextStyle::new(11.2, 420.0).family(Family::SystemMono).lh(16.0))
                     .color(p.text_secondary)
                     .w_full()
-                    .wrap(),
+                    .wrap_anywhere()
+                    .max_lines(5),
             )
+            .children(s.is_link_preview_loading(item.id, url).then(|| {
+                text("Loading preview…")
+                    .font(TextStyle::new(11.0, 460.0))
+                    .color(p.text_tertiary)
+            }))
             .children(has_tracking.then(|| {
                 text("Contains tracking parameters — use Clean URL below to strip them.")
                     .font(TextStyle::new(11.0, 460.0))
@@ -2001,6 +2064,80 @@ fn build_hero_preview(s: &ClippyState, item: &ClipItem, p: &Palette) -> El {
                 )
         }
     }
+}
+
+fn build_link_preview(
+    s: &ClippyState,
+    item: &ClipItem,
+    preview: &LinkPreview,
+    host: &str,
+    url: &str,
+    p: &Palette,
+) -> El {
+    let image = s.loaded_image(item);
+    // Wide artwork reads best as a banner; square artwork (album covers, avatars) beside the text.
+    let is_banner = image
+        .and_then(|img| img.size())
+        .is_some_and(|[w, h]| w as f32 >= h as f32 * 1.4);
+
+    let site = if preview.site_name.is_empty() { host } else { &preview.site_name };
+    let mut details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(site).font(TextStyle::new(10.6, 560.0)).color(rgb_a(0x34, 0xD3, 0x99, 1.0)))
+        .child(
+            text(&preview.title)
+                .font(TextStyle::new(14.0, 600.0).lh(18.0))
+                .color(p.text_primary)
+                .w_full()
+                .wrap_anywhere()
+                .max_lines(if is_banner { 1 } else { 2 }),
+        );
+    if !preview.description.is_empty() {
+        details = details.child(
+            text(&preview.description)
+                .font(TextStyle::new(11.8, 430.0).lh(16.5))
+                .color(p.text_secondary)
+                .w_full()
+                .wrap_anywhere()
+                .max_lines(match (is_banner, image.is_some()) {
+                    (true, _) => 2,
+                    (false, true) => 3,
+                    (false, false) => 6,
+                }),
+        );
+    }
+
+    let mut card = glass_well("hero-link-preview", p).clip_rounded(13.0);
+    let mut content = row().w_full().gap(12.0);
+    if let Some(img) = image {
+        if is_banner {
+            card = card.child(el().w_full().h(124.0).pixels_fit(img.pixels(), SurfaceFit::Fill));
+        } else {
+            content = content.child(
+                el().size(92.0, 92.0)
+                    .radius(9.0)
+                    .clip_rounded(9.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            );
+        }
+    }
+    card.child(
+        col()
+            .w_full()
+            .padding(13.0)
+            .gap(8.0)
+            .child(content.child(details))
+            .child(
+                text(url)
+                    .font(TextStyle::new(10.4, 420.0).family(Family::SystemMono).lh(14.0))
+                    .color(p.text_tertiary)
+                    .w_full()
+                    .wrap_anywhere()
+                    .max_lines(1),
+            ),
+    )
 }
 
 fn soft_action_button(
@@ -2768,6 +2905,33 @@ fn build_settings_privacy(s: &ClippyState, p: &Palette) -> El {
             })),
     );
 
+    let previews_card = settings_card("card-link-previews", p).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Link Previews")
+                            .font(TextStyle::new(12.6, 580.0))
+                            .color(p.text_primary),
+                    )
+                    .child(
+                        text("Contacts the linked site when selected; skips sign-in links")
+                            .font(TextStyle::new(10.8, 430.0))
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(toggle_switch("sw-link-previews", cfg.link_previews, p, |s| {
+                s.update_settings(|c| c.link_previews = !c.link_previews);
+            })),
+    );
+
     let mut otp_pills = row().gap(5.0).center_y();
     for mins in [5u64, 10, 15, 30] {
         otp_pills = otp_pills.child(choice_pill(
@@ -2902,6 +3066,7 @@ fn build_settings_privacy(s: &ClippyState, p: &Palette) -> El {
         .w_full()
         .gap(10.0)
         .child(protect_card)
+        .child(previews_card)
         .child(timers_card)
         .child(excl_card)
 }
